@@ -191,7 +191,7 @@ final class EditorInteractionState: ObservableObject {
     func hasKeyboardFocus(requireActiveKeyWindow: Bool = false) -> Bool {
         guard let textView, let window = textView.window else { return false }
         if requireActiveKeyWindow {
-            guard let app = NSApp, app.isActive, window.isKeyWindow else { return false }
+            guard window.isKeyWindow, window.styleMask.contains(.nonactivatingPanel) || NSApp.isActive else { return false }
         }
         return window.firstResponder === textView
     }
@@ -389,7 +389,7 @@ final class EditorInteractionState: ObservableObject {
         focusAttemptsRemaining = 0
         if let window = textView.window {
             if window.isVisible {
-                NSApp.activate(ignoringOtherApps: true)
+                if !window.styleMask.contains(.nonactivatingPanel) { NSApp.activate(ignoringOtherApps: true) }
                 window.makeKeyAndOrderFront(nil)
             }
             window.makeFirstResponder(textView)

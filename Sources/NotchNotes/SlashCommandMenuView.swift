@@ -269,6 +269,7 @@ private final class SlashCommandPopupPanel: NSPanel {
 @MainActor
 final class SlashCommandPopupController {
     private weak var parentWindow: NSWindow?
+    nonisolated(unsafe) private var parentObserver: NSObjectProtocol?
     private let store: NoteStore
     private let settingsStore: AppSettingsStore
     private let editorInteractionState: EditorInteractionState
@@ -341,6 +342,7 @@ final class SlashCommandPopupController {
     }
 
     deinit {
+        if let parentObserver { NotificationCenter.default.removeObserver(parentObserver) }
         notificationObservers.forEach(NotificationCenter.default.removeObserver(_:))
     }
 
@@ -387,16 +389,16 @@ final class SlashCommandPopupController {
                 using: scheduleHide
             )
         )
-        if let parentWindow {
-            notificationObservers.append(
-                NotificationCenter.default.addObserver(
-                    forName: NSWindow.didResignKeyNotification,
-                    object: parentWindow,
-                    queue: nil,
-                    using: scheduleHide
-                )
-            )
-        }
+        if let parentWindow { attach(to: parentWindow) }
+    }
+
+    func attach(to window: NSWindow) {
+        hide()
+        if let parentObserver { NotificationCenter.default.removeObserver(parentObserver) }
+        parentWindow = window
+        parentObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.hide() } }
     }
 
     private func scheduleSync() {
