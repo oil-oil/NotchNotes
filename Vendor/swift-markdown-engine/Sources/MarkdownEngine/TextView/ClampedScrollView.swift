@@ -48,10 +48,11 @@ final class ClampedScrollView: NSScrollView {
             ?? documentView?.bounds.height ?? 0
         let minY = -contentInsets.top
         let maxY = max(minY, realHeight - contentView.bounds.height)
-        let y = min(max(contentView.bounds.minY - delta, minY), maxY)
+        let previousY = contentView.bounds.minY
+        let y = min(max(previousY - delta, minY), maxY)
+        guard y != previousY else { return }
         contentView.scroll(to: NSPoint(x: contentView.bounds.minX, y: y))
         reflectScrolledClipView(contentView)
-        clampToInsets()
         flashScrollers()
     }
 
