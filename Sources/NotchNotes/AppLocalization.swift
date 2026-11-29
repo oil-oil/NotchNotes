@@ -57,16 +57,207 @@ struct AppStrings: Sendable {
         }
     }
 
+    var displayMenuTitle: String {
+        isChinese ? "显示器" : "Display"
+    }
+
     func displayHeader(_ displayTitle: String) -> String {
         isChinese ? "显示器 · \(displayTitle)" : "Display · \(displayTitle)"
     }
 
     var automaticDisplay: String {
-        isChinese ? "自动" : "Automatic"
+        isChinese ? "自动（跟随鼠标）" : "Automatic (Follow Pointer)"
     }
 
     var builtInDisplay: String {
         isChinese ? "内建显示器" : "Built-in Display"
+    }
+
+    var disconnectedDisplay: String {
+        isChinese ? "已断开的显示器" : "Disconnected Display"
+    }
+
+    // MARK: - Window Size
+
+    var windowSizeMenuTitle: String {
+        isChinese ? "窗口大小" : "Window Size"
+    }
+
+    func windowSizeHeader(_ summary: String) -> String {
+        isChinese ? "窗口大小 · \(summary)" : "Window Size · \(summary)"
+    }
+
+    func drawerSizePresetTitle(_ preset: DrawerSizePreset) -> String {
+        switch preset {
+        case .small:
+            return isChinese ? "小" : "Small"
+        case .medium:
+            return isChinese ? "中" : "Medium"
+        case .large:
+            return isChinese ? "大" : "Large"
+        case .custom:
+            return isChinese ? "自定义" : "Custom"
+        }
+    }
+
+    func drawerSizeSummary(_ preference: DrawerSizePreference) -> String {
+        switch preference.preset {
+        case .small, .medium, .large:
+            return drawerSizePresetTitle(preference.preset)
+        case .custom:
+            let w = Int(preference.customSize.width.rounded())
+            let h = Int(preference.customSize.height.rounded())
+            return isChinese ? "自定义 (\(w)×\(h))" : "Custom (\(w)×\(h))"
+        }
+    }
+
+    func drawerSizePresetMenuItem(_ preset: DrawerSizePreset) -> String {
+        let title = drawerSizePresetTitle(preset)
+        guard let size = preset.referenceSize else {
+            return customWindowSizeMenuItem
+        }
+        return "\(title) (\(Int(size.width)) × \(Int(size.height)))"
+    }
+
+    var customWindowSizeMenuItem: String {
+        isChinese ? "自定义大小…" : "Custom Size…"
+    }
+
+    func customWindowSizeActiveMenuItem(width: CGFloat, height: CGFloat) -> String {
+        let w = Int(width.rounded())
+        let h = Int(height.rounded())
+        return isChinese ? "自定义 (\(w) × \(h))…" : "Custom (\(w) × \(h))…"
+    }
+
+    var customWindowSizeTitle: String {
+        isChinese ? "自定义窗口大小" : "Custom Window Size"
+    }
+
+    var customWindowSizeMessage: String {
+        let minW = Int(DrawerSizeBounds.minWidth)
+        let maxW = Int(DrawerSizeBounds.maxWidth)
+        let minH = Int(DrawerSizeBounds.minHeight)
+        let maxH = Int(DrawerSizeBounds.maxHeight)
+        return isChinese
+            ? "输入窗口宽度（\(minW)–\(maxW) pt）与高度（\(minH)–\(maxH) pt）。超出当前屏幕范围的尺寸会自动适配。"
+            : "Enter window width (\(minW)–\(maxW) pt) and height (\(minH)–\(maxH) pt). Sizes larger than the active screen are clamped automatically."
+    }
+
+    var widthLabel: String {
+        isChinese ? "宽度" : "Width"
+    }
+
+    var heightLabel: String {
+        isChinese ? "高度" : "Height"
+    }
+
+    var apply: String {
+        isChinese ? "应用" : "Apply"
+    }
+
+    var cancel: String {
+        isChinese ? "取消" : "Cancel"
+    }
+
+    var invalidWindowSizeTitle: String {
+        isChinese ? "无效的窗口尺寸" : "Invalid Window Size"
+    }
+
+    var invalidWindowSizeMessage: String {
+        let minW = Int(DrawerSizeBounds.minWidth)
+        let maxW = Int(DrawerSizeBounds.maxWidth)
+        let minH = Int(DrawerSizeBounds.minHeight)
+        let maxH = Int(DrawerSizeBounds.maxHeight)
+        return isChinese
+            ? "请输入有效的正整数，宽度范围 \(minW)–\(maxW) pt，高度范围 \(minH)–\(maxH) pt。"
+            : "Please enter valid positive numbers (width \(minW)–\(maxW) pt, height \(minH)–\(maxH) pt)."
+    }
+
+    // MARK: - Document Storage Location
+
+    var storageLocationMenuTitle: String {
+        isChinese ? "文档保存位置" : "Storage Location"
+    }
+
+    func storageLocationPathHeader(_ displayPath: String) -> String {
+        isChinese ? "当前位置：\(displayPath)" : "Current: \(displayPath)"
+    }
+
+    var revealStorageInFinder: String {
+        isChinese ? "在访达中显示" : "Show in Finder"
+    }
+
+    var changeStorageLocation: String {
+        isChinese ? "更改保存位置…" : "Change Location…"
+    }
+
+    var resetStorageLocation: String {
+        isChinese ? "恢复默认位置" : "Reset to Default"
+    }
+
+    var chooseStorageFolderPrompt: String {
+        isChinese ? "选择" : "Choose"
+    }
+
+    var chooseStorageFolderMessage: String {
+        isChinese
+            ? "选择用于保存 NotchNotes 笔记文件的文件夹。"
+            : "Choose a folder to store your NotchNotes notes."
+    }
+
+    var storageLocationSwitchedTitle: String {
+        isChinese ? "已切换文档保存位置" : "Storage Location Updated"
+    }
+
+    func storageLocationLoadedExistingMessage(
+        directoryPath: String,
+        noteCount: Int,
+        previousDirectoryPath: String?
+    ) -> String {
+        if isChinese {
+            if let previousDirectoryPath, !previousDirectoryPath.isEmpty {
+                return "已加载 \(directoryPath) 中现有的 \(noteCount) 篇笔记，未覆盖目标目录内容。原有笔记仍完整保留在 \(previousDirectoryPath)。"
+            }
+            return "已加载 \(directoryPath) 中现有的 \(noteCount) 篇笔记。"
+        }
+        let noteNoun = noteCount == 1 ? "note" : "notes"
+        if let previousDirectoryPath, !previousDirectoryPath.isEmpty {
+            return "Loaded \(noteCount) existing \(noteNoun) from \(directoryPath) without overwriting them. Your previous notes remain saved at \(previousDirectoryPath)."
+        }
+        return "Loaded \(noteCount) existing \(noteNoun) from \(directoryPath)."
+    }
+
+    var storageLocationSwitchFailedTitle: String {
+        isChinese ? "无法更改文档保存位置" : "Couldn’t Change Storage Location"
+    }
+
+    func storageDirectoryErrorMessage(_ error: StorageDirectoryError) -> String {
+        switch error {
+        case let .notADirectory(path):
+            return isChinese
+                ? "所选路径不是文件夹：\(path)"
+                : "Selected path is not a folder: \(path)"
+        case let .cannotCreateDirectory(path, reason):
+            return isChinese
+                ? "无法创建文件夹 \(path)：\(reason)"
+                : "Could not create folder \(path): \(reason)"
+        case let .notWritable(path):
+            return isChinese
+                ? "没有该文件夹的写入权限：\(path)"
+                : "Folder is not writable: \(path)"
+        case let .corruptedArchive(path):
+            return isChinese
+                ? "目标位置已存在的笔记文件无法读取（\(path)），为避免数据丢失已取消切换。"
+                : "Existing notes file at \(path) could not be read and was left untouched."
+        case .defaultDirectoryUnavailable:
+            return isChinese
+                ? "无法定位默认的 NotchNotes 文档保存位置。"
+                : "Could not resolve the default NotchNotes storage folder."
+        case let .migrationFailed(reason):
+            return isChinese
+                ? "无法将笔记保存到目标文件夹：\(reason)"
+                : "Could not save notes to the selected folder: \(reason)"
+        }
     }
 
     var languageHeader: String {
@@ -385,7 +576,7 @@ struct AppStrings: Sendable {
     }
 
     var showInFinder: String {
-        isChinese ? "在 Finder 中显示" : "Show in Finder"
+        isChinese ? "在访达中显示" : "Show in Finder"
     }
 
     var removeFromShelf: String {

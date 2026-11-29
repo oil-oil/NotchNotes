@@ -599,10 +599,10 @@ public enum NotchNotesCLIRunner {
             return .failure("NotchNotes is not running.")
         }
 
-        guard let archiveURL = NoteStorage.defaultArchiveURL(environment: environment) else {
+        let defaults = NoteStorage.resolveUserDefaults(environment: environment)
+        guard let archiveURL = NoteStorage.activeArchiveURL(defaults: defaults, environment: environment) else {
             throw NoteStorageError.persistenceFailed("Unable to resolve NotchNotes data directory.")
         }
-        let defaults = NoteStorage.resolveUserDefaults(environment: environment)
 
         return try NoteStorage.withExclusiveFileLock(for: archiveURL) {
             if request.action == .shelf {

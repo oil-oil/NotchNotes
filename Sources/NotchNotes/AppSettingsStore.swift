@@ -30,6 +30,110 @@ enum TriggerMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum DrawerSizePreset: String, CaseIterable, Identifiable, Sendable {
+    case small
+    case medium
+    case large
+    case custom
+
+    var id: String { rawValue }
+
+    var title: String {
+        title(for: .english)
+    }
+
+    func title(for language: AppLanguage) -> String {
+        AppStrings(language: language).drawerSizePresetTitle(self)
+    }
+
+    var referenceSize: NSSize? {
+        switch self {
+        case .small:
+            return NSSize(width: 420, height: 340)
+        case .medium:
+            return NSSize(width: 480, height: 408)
+        case .large:
+            return NSSize(width: 620, height: 540)
+        case .custom:
+            return nil
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .small:
+            return "rectangle.compress.vertical"
+        case .medium:
+            return "rectangle"
+        case .large:
+            return "rectangle.expand.vertical"
+        case .custom:
+            return "slider.horizontal.3"
+        }
+    }
+}
+
+enum DrawerSizeBounds {
+    static let minWidth: CGFloat = 400
+    static let maxWidth: CGFloat = 1200
+    static let minHeight: CGFloat = 300
+    static let maxHeight: CGFloat = 900
+    static let defaultCustomWidth: CGFloat = 480
+    static let defaultCustomHeight: CGFloat = 408
+
+    static func clampWidth(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite else { return defaultCustomWidth }
+        return min(max(value.rounded(), minWidth), maxWidth)
+    }
+
+    static func clampHeight(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite else { return defaultCustomHeight }
+        return min(max(value.rounded(), minHeight), maxHeight)
+    }
+}
+
+struct DrawerSizePreference: Equatable, Sendable {
+    let preset: DrawerSizePreset
+    let customSize: NSSize
+
+    static let defaultPreference = DrawerSizePreference(
+        preset: .medium,
+        customSize: NSSize(
+            width: DrawerSizeBounds.defaultCustomWidth,
+            height: DrawerSizeBounds.defaultCustomHeight
+        )
+    )
+
+    static func parseCustomSize(widthText: String, heightText: String) -> NSSize? {
+        guard let rawWidth = parseDimension(widthText),
+              let rawHeight = parseDimension(heightText),
+              rawWidth > 0,
+              rawHeight > 0 else {
+            return nil
+        }
+        return NSSize(
+            width: DrawerSizeBounds.clampWidth(rawWidth),
+            height: DrawerSizeBounds.clampHeight(rawHeight)
+        )
+    }
+
+    private static func parseDimension(_ rawText: String) -> CGFloat? {
+        var trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for suffix in ["pt", "px"] where trimmed.hasSuffix(suffix) {
+            trimmed = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !trimmed.isEmpty, let value = Double(trimmed), value.isFinite else {
+            return nil
+        }
+        return CGFloat(value)
+    }
+}
+
+enum DisplaySelection: Equatable, Sendable {
+    case followPointer
+    case fixed(CGDirectDisplayID)
+}
+
 @MainActor
 final class AppSettingsStore: ObservableObject {
     @Published var triggerMode: TriggerMode {
@@ -46,6 +150,35 @@ final class AppSettingsStore: ObservableObject {
             }
         }
     }
+    @Published var drawerSizePreset: DrawerSizePreset {
+        didSet {
+            defaults.set(drawerSizePreset.rawValue, forKey: Self.drawerSizePresetKey)
+            publishDrawerSizePreferenceIfNeeded()
+        }
+    }
+    @Published var customDrawerWidth: CGFloat {
+        didSet {
+            let clamped = DrawerSizeBounds.clampWidth(customDrawerWidth)
+            if customDrawerWidth != clamped {
+                customDrawerWidth = clamped
+                return
+            }
+            defaults.set(Double(clamped), forKey: Self.customDrawerWidthKey)
+            publishDrawerSizePreferenceIfNeeded()
+        }
+    }
+    @Published var customDrawerHeight: CGFloat {
+        didSet {
+            let clamped = DrawerSizeBounds.clampHeight(customDrawerHeight)
+            if customDrawerHeight != clamped {
+                customDrawerHeight = clamped
+                return
+            }
+            defaults.set(Double(clamped), forKey: Self.customDrawerHeightKey)
+            publishDrawerSizePreferenceIfNeeded()
+        }
+    }
+    @Published private(set) var drawerSizePreference: DrawerSizePreference
     @Published var language: AppLanguage {
         didSet {
             defaults.set(language.rawValue, forKey: Self.languageKey)
@@ -62,6 +195,9 @@ final class AppSettingsStore: ObservableObject {
 
     private static let triggerModeKey = "notchNotes.triggerMode"
     private static let selectedDisplayIDKey = "notchNotes.selectedDisplayID"
+    private static let drawerSizePresetKey = "notchNotes.drawerSizePreset"
+    private static let customDrawerWidthKey = "notchNotes.customDrawerWidth"
+    private static let customDrawerHeightKey = "notchNotes.customDrawerHeight"
     private static let languageKey = "notchNotes.language"
     private static let ownsSleepDisabledKey = "notchNotes.ownsSleepDisabled"
     private static let completedSleepGuardMigrationKey = "notchNotes.completedPrivilegedSleepGuardMigrationV1"
@@ -73,11 +209,48 @@ final class AppSettingsStore: ObservableObject {
     private var externalKeepAwakeTask: Task<Void, Never>?
     private var keepAwakeActivity: KeepAwakeActivity?
     private var applicationDidBecomeActiveCancellable: AnyCancellable?
+    private var isBatchUpdatingDrawerSize = false
     private var needsSleepRecoveryAfterLaunch = false
     private var needsLegacySleepRecovery = false
 
     var strings: AppStrings {
         AppStrings(language: language)
+    }
+
+    var displaySelection: DisplaySelection {
+        get {
+            selectedDisplayID.map(DisplaySelection.fixed) ?? .followPointer
+        }
+        set {
+            switch newValue {
+            case .followPointer:
+                selectedDisplayID = nil
+            case let .fixed(displayID):
+                selectedDisplayID = displayID
+            }
+        }
+    }
+
+    func setCustomDrawerSize(width: CGFloat, height: CGFloat) {
+        let clampedWidth = DrawerSizeBounds.clampWidth(width)
+        let clampedHeight = DrawerSizeBounds.clampHeight(height)
+        isBatchUpdatingDrawerSize = true
+        customDrawerWidth = clampedWidth
+        customDrawerHeight = clampedHeight
+        drawerSizePreset = .custom
+        isBatchUpdatingDrawerSize = false
+        publishDrawerSizePreferenceIfNeeded()
+    }
+
+    private func publishDrawerSizePreferenceIfNeeded() {
+        guard !isBatchUpdatingDrawerSize else { return }
+        let next = DrawerSizePreference(
+            preset: drawerSizePreset,
+            customSize: NSSize(width: customDrawerWidth, height: customDrawerHeight)
+        )
+        if drawerSizePreference != next {
+            drawerSizePreference = next
+        }
     }
 
     var canConfigureLaunchAtLogin: Bool {
@@ -102,6 +275,21 @@ final class AppSettingsStore: ObservableObject {
         triggerMode = rawMode.flatMap(TriggerMode.init(rawValue:)) ?? .hover
         selectedDisplayID = (defaults.object(forKey: Self.selectedDisplayIDKey) as? NSNumber)
             .map { CGDirectDisplayID($0.uint32Value) }
+        let initialPreset = defaults.string(forKey: Self.drawerSizePresetKey)
+            .flatMap(DrawerSizePreset.init(rawValue:)) ?? .medium
+        let storedCustomWidth = (defaults.object(forKey: Self.customDrawerWidthKey) as? NSNumber)
+            .map { CGFloat($0.doubleValue) } ?? DrawerSizeBounds.defaultCustomWidth
+        let storedCustomHeight = (defaults.object(forKey: Self.customDrawerHeightKey) as? NSNumber)
+            .map { CGFloat($0.doubleValue) } ?? DrawerSizeBounds.defaultCustomHeight
+        let clampedWidth = DrawerSizeBounds.clampWidth(storedCustomWidth)
+        let clampedHeight = DrawerSizeBounds.clampHeight(storedCustomHeight)
+        drawerSizePreset = initialPreset
+        customDrawerWidth = clampedWidth
+        customDrawerHeight = clampedHeight
+        drawerSizePreference = DrawerSizePreference(
+            preset: initialPreset,
+            customSize: NSSize(width: clampedWidth, height: clampedHeight)
+        )
         language = defaults.string(forKey: Self.languageKey)
             .flatMap(AppLanguage.init(rawValue:))
             ?? AppLanguage.defaultLanguage(forPreferredLanguages: preferredLanguages)

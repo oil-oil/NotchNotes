@@ -9,12 +9,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusContextMenu: NSMenu?
     private var launchAtLoginMenuItem: NSMenuItem?
     private var languageMenuItems: [NSMenuItem] = []
+    private var windowSizeMenuItems: [NSMenuItem] = []
+    private var customWindowSizeMenuItem: NSMenuItem?
+    private var displaySubmenu: NSMenu?
+    private var storagePathMenuItem: NSMenuItem?
+    private var resetStorageMenuItem: NSMenuItem?
     private var languageCancellable: AnyCancellable?
     var settingsStoreOverrideForTesting: AppSettingsStore? {
         didSet {
             observeLanguageChanges()
         }
     }
+    var noteStoreOverrideForTesting: NoteStore?
 
     private var currentLanguage: AppLanguage {
         activeSettingsStore?.language ?? .english
@@ -157,6 +163,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         copySkillPromptItem.target = self
         menu.addItem(copySkillPromptItem)
 
+        let windowSizeItem = NSMenuItem(title: resolvedStrings.windowSizeMenuTitle, action: nil, keyEquivalent: "")
+        let windowSizeSubmenu = NSMenu(title: resolvedStrings.windowSizeMenuTitle)
+        windowSizeSubmenu.delegate = self
+        var builtSizeItems: [NSMenuItem] = []
+        for preset in [DrawerSizePreset.small, .medium, .large] {
+            let item = NSMenuItem(
+                title: resolvedStrings.drawerSizePresetMenuItem(preset),
+                action: #selector(selectDrawerSizePresetFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = preset.rawValue
+            item.state = (activeSettingsStore?.drawerSizePreset == preset) ? .on : .off
+            windowSizeSubmenu.addItem(item)
+            builtSizeItems.append(item)
+        }
+        windowSizeSubmenu.addItem(.separator())
+        let customSizeTitle: String
+        if let settingsStore = activeSettingsStore, settingsStore.drawerSizePreset == .custom {
+            customSizeTitle = resolvedStrings.customWindowSizeActiveMenuItem(
+                width: settingsStore.customDrawerWidth,
+                height: settingsStore.customDrawerHeight
+            )
+        } else {
+            customSizeTitle = resolvedStrings.customWindowSizeMenuItem
+        }
+        let customSizeItem = NSMenuItem(
+            title: customSizeTitle,
+            action: #selector(promptCustomWindowSizeFromMenu),
+            keyEquivalent: ""
+        )
+        customSizeItem.target = self
+        customSizeItem.state = (activeSettingsStore?.drawerSizePreset == .custom) ? .on : .off
+        windowSizeSubmenu.addItem(customSizeItem)
+        windowSizeMenuItems = builtSizeItems
+        customWindowSizeMenuItem = customSizeItem
+        windowSizeItem.submenu = windowSizeSubmenu
+        menu.addItem(windowSizeItem)
+
+        let displayItem = NSMenuItem(title: resolvedStrings.displayMenuTitle, action: nil, keyEquivalent: "")
+        let builtDisplaySubmenu = NSMenu(title: resolvedStrings.displayMenuTitle)
+        builtDisplaySubmenu.delegate = self
+        displaySubmenu = builtDisplaySubmenu
+        rebuildDisplaySubmenu(builtDisplaySubmenu, language: resolvedLanguage)
+        displayItem.submenu = builtDisplaySubmenu
+        menu.addItem(displayItem)
+
+        let storageItem = NSMenuItem(title: resolvedStrings.storageLocationMenuTitle, action: nil, keyEquivalent: "")
+        let storageSubmenu = NSMenu(title: resolvedStrings.storageLocationMenuTitle)
+        storageSubmenu.autoenablesItems = false
+        storageSubmenu.delegate = self
+        let pathTitle = resolvedStrings.storageLocationPathHeader(activeNoteStore?.displayStoragePath ?? "")
+        let pathItem = NSMenuItem(title: pathTitle, action: nil, keyEquivalent: "")
+        pathItem.isEnabled = false
+        storageSubmenu.addItem(pathItem)
+        storagePathMenuItem = pathItem
+        storageSubmenu.addItem(.separator())
+
+        let revealStorageItem = NSMenuItem(
+            title: resolvedStrings.revealStorageInFinder,
+            action: #selector(revealStorageLocationFromMenu),
+            keyEquivalent: ""
+        )
+        revealStorageItem.target = self
+        storageSubmenu.addItem(revealStorageItem)
+
+        let changeStorageItem = NSMenuItem(
+            title: resolvedStrings.changeStorageLocation,
+            action: #selector(chooseStorageLocationFromMenu),
+            keyEquivalent: ""
+        )
+        changeStorageItem.target = self
+        storageSubmenu.addItem(changeStorageItem)
+
+        let resetStorageItem = NSMenuItem(
+            title: resolvedStrings.resetStorageLocation,
+            action: #selector(resetStorageLocationFromMenu),
+            keyEquivalent: ""
+        )
+        resetStorageItem.target = self
+        resetStorageItem.isEnabled = activeNoteStore?.isUsingCustomStorageDirectory == true
+        storageSubmenu.addItem(resetStorageItem)
+        resetStorageMenuItem = resetStorageItem
+        storageItem.submenu = storageSubmenu
+        menu.addItem(storageItem)
+
         let languageItem = NSMenuItem(title: resolvedStrings.languageMenuTitle, action: nil, keyEquivalent: "")
         let languageSubmenu = NSMenu(title: resolvedStrings.languageMenuTitle)
         var builtLanguageItems: [NSMenuItem] = []
@@ -196,6 +288,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             launchAtLoginMenuItem.state = (activeSettingsStore?.isLaunchAtLoginEnabled == true) ? .on : .off
         }
 
+        if let settingsStore = activeSettingsStore {
+            let resolvedStrings = AppStrings(language: settingsStore.language)
+            for item in windowSizeMenuItems {
+                if let rawValue = item.representedObject as? String,
+                   let preset = DrawerSizePreset(rawValue: rawValue) {
+                    item.state = (settingsStore.drawerSizePreset == preset) ? .on : .off
+                }
+            }
+            if let customWindowSizeMenuItem {
+                customWindowSizeMenuItem.state = (settingsStore.drawerSizePreset == .custom) ? .on : .off
+                customWindowSizeMenuItem.title = settingsStore.drawerSizePreset == .custom
+                    ? resolvedStrings.customWindowSizeActiveMenuItem(
+                        width: settingsStore.customDrawerWidth,
+                        height: settingsStore.customDrawerHeight
+                    )
+                    : resolvedStrings.customWindowSizeMenuItem
+            }
+        }
+
+        if let displaySubmenu, menu === displaySubmenu || menu === statusContextMenu {
+            rebuildDisplaySubmenu(displaySubmenu, language: currentLanguage)
+        }
+
+        if let noteStore = activeNoteStore {
+            let resolvedStrings = strings
+            storagePathMenuItem?.title = resolvedStrings.storageLocationPathHeader(noteStore.displayStoragePath)
+            resetStorageMenuItem?.isEnabled = noteStore.isUsingCustomStorageDirectory
+        }
+
         for item in languageMenuItems {
             if let rawValue = item.representedObject as? String,
                let itemLanguage = AppLanguage(rawValue: rawValue) {
@@ -204,8 +325,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func rebuildDisplaySubmenu(_ submenu: NSMenu, language: AppLanguage) {
+        submenu.removeAllItems()
+        let resolvedStrings = AppStrings(language: language)
+        let currentSelection = activeSettingsStore?.displaySelection ?? .followPointer
+
+        let autoItem = NSMenuItem(
+            title: resolvedStrings.automaticDisplay,
+            action: #selector(selectDisplayFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        autoItem.target = self
+        autoItem.representedObject = nil
+        autoItem.state = (currentSelection == .followPointer) ? .on : .off
+        submenu.addItem(autoItem)
+
+        let options = NotchGeometry.displayOptions(language: language)
+        for display in options {
+            let item = NSMenuItem(
+                title: display.name,
+                action: #selector(selectDisplayFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = NSNumber(value: display.id)
+            item.state = (currentSelection == .fixed(display.id)) ? .on : .off
+            submenu.addItem(item)
+        }
+
+        if case let .fixed(pinnedID) = currentSelection,
+           !options.contains(where: { $0.id == pinnedID }) {
+            submenu.addItem(.separator())
+            let disconnectedItem = NSMenuItem(
+                title: resolvedStrings.disconnectedDisplay,
+                action: nil,
+                keyEquivalent: ""
+            )
+            disconnectedItem.isEnabled = false
+            disconnectedItem.state = .on
+            submenu.addItem(disconnectedItem)
+        }
+    }
+
     private var activeSettingsStore: AppSettingsStore? {
         settingsStoreOverrideForTesting ?? panelController?.appSettingsStore
+    }
+
+    private var activeNoteStore: NoteStore? {
+        noteStoreOverrideForTesting ?? panelController?.noteStore
     }
 
     func makeEditMenu(language: AppLanguage? = nil) -> NSMenu {
@@ -413,6 +580,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         settingsStore.language = language
         refreshLocalizedUI()
+    }
+
+    @objc func selectDrawerSizePresetFromMenu(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String,
+              let preset = DrawerSizePreset(rawValue: rawValue),
+              let settingsStore = activeSettingsStore else {
+            return
+        }
+        settingsStore.drawerSizePreset = preset
+    }
+
+    @objc func promptCustomWindowSizeFromMenu() {
+        guard let settingsStore = activeSettingsStore else { return }
+        SettingsDialogCoordinator.promptCustomWindowSize(
+            settingsStore: settingsStore,
+            currentExpandedSize: panelController?.currentExpandedSize,
+            workspaceState: panelController?.workspaceState
+        )
+    }
+
+    @objc func selectDisplayFromMenu(_ sender: NSMenuItem) {
+        guard let settingsStore = activeSettingsStore else { return }
+        if let number = sender.representedObject as? NSNumber {
+            settingsStore.displaySelection = .fixed(CGDirectDisplayID(number.uint32Value))
+        } else {
+            settingsStore.displaySelection = .followPointer
+        }
+    }
+
+    @objc func revealStorageLocationFromMenu() {
+        guard let noteStore = activeNoteStore else { return }
+        SettingsDialogCoordinator.revealStorageLocation(in: noteStore)
+    }
+
+    @objc func chooseStorageLocationFromMenu() {
+        guard let noteStore = activeNoteStore,
+              let settingsStore = activeSettingsStore else {
+            return
+        }
+        SettingsDialogCoordinator.chooseStorageLocation(
+            store: noteStore,
+            settingsStore: settingsStore,
+            workspaceState: panelController?.workspaceState
+        )
+    }
+
+    @objc func resetStorageLocationFromMenu() {
+        guard let noteStore = activeNoteStore,
+              let settingsStore = activeSettingsStore else {
+            return
+        }
+        SettingsDialogCoordinator.resetStorageLocation(
+            store: noteStore,
+            settingsStore: settingsStore,
+            workspaceState: panelController?.workspaceState
+        )
     }
 
     @objc func toggleLaunchAtLogin() {

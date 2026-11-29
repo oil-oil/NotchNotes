@@ -201,6 +201,106 @@ struct NotchPanelActivationTests {
         #expect(!context.controller.isExpanded)
     }
 
+    @Test
+    func changingWindowSizeResizesOpenDrawerImmediately() throws {
+        let context = try makeIsolatedController()
+        defer { context.cleanup() }
+
+        context.controller.expand(animated: false, activate: false)
+        #expect(context.controller.isExpanded)
+
+        let mediumSize = context.controller.currentDrawerFrame.size
+        context.controller.appSettingsStore.drawerSizePreset = .small
+        let smallSize = context.controller.currentDrawerFrame.size
+        #expect(smallSize.width < mediumSize.width)
+        #expect(smallSize.height < mediumSize.height)
+        #expect(smallSize.width == 420)
+        #expect(smallSize.height == 340)
+
+        context.controller.appSettingsStore.drawerSizePreset = .large
+        let largeSize = context.controller.currentDrawerFrame.size
+        #expect(largeSize.width >= mediumSize.width)
+        #expect(largeSize.height >= mediumSize.height)
+
+        context.controller.appSettingsStore.setCustomDrawerSize(width: 560, height: 450)
+        let customSize = context.controller.currentDrawerFrame.size
+        #expect(customSize.width <= 560)
+        #expect(customSize.height <= 450)
+        #expect(customSize.width > smallSize.width)
+        #expect(customSize.height > smallSize.height)
+    }
+
+    @Test
+    func statusContextMenuReflectsWindowSizeDisplayAndStorageLocation() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchStatusMenuTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let suiteName = "NotchNotesTests.StatusMenuExtra.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer {
+            defaults.removeTestSuiteAndPlist(named: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let noteStore = NoteStore(
+            defaults: defaults,
+            archiveURL: tempDir.appendingPathComponent("notes.json")
+        )
+        let settingsStore = AppSettingsStore(
+            defaults: defaults,
+            systemSleepGuard: StubPanelSystemSleepGuard(),
+            sleepDisabledState: { false },
+            launchAtLoginController: StubPanelLaunchAtLoginController()
+        )
+        let appDelegate = AppDelegate()
+        appDelegate.settingsStoreOverrideForTesting = settingsStore
+        appDelegate.noteStoreOverrideForTesting = noteStore
+
+        let menu = appDelegate.makeStatusContextMenu()
+
+        let sizeSubmenu = try #require(menu.items.first { $0.title == "Window Size" }?.submenu)
+        let smallItem = try #require(sizeSubmenu.items.first { $0.title.hasPrefix("Small") })
+        let mediumItem = try #require(sizeSubmenu.items.first { $0.title.hasPrefix("Medium") })
+        #expect(mediumItem.state == .on)
+        #expect(smallItem.state == .off)
+
+        appDelegate.selectDrawerSizePresetFromMenu(smallItem)
+        appDelegate.menuNeedsUpdate(menu)
+        #expect(settingsStore.drawerSizePreset == .small)
+        #expect(smallItem.state == .on)
+        #expect(mediumItem.state == .off)
+
+        let displaySubmenu = try #require(menu.items.first { $0.title == "Display" }?.submenu)
+        let autoDisplayItem = try #require(displaySubmenu.items.first { $0.title == "Automatic (Follow Pointer)" })
+        #expect(autoDisplayItem.state == .on)
+
+        let storageSubmenu = try #require(menu.items.first { $0.title == "Storage Location" }?.submenu)
+        #expect(!storageSubmenu.autoenablesItems)
+        appDelegate.menuNeedsUpdate(storageSubmenu)
+        storageSubmenu.update()
+        #expect(storageSubmenu.items.first?.title.contains(tempDir.lastPathComponent) == true)
+        let resetItem = try #require(storageSubmenu.items.first { $0.title == "Reset to Default" })
+        #expect(!resetItem.isEnabled)
+
+        // Switching to a custom directory enables Reset to Default even after AppKit's menu.update().
+        let customDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchStatusMenuCustom-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: customDir) }
+        _ = try noteStore.switchStorageDirectory(to: customDir)
+        appDelegate.menuNeedsUpdate(storageSubmenu)
+        storageSubmenu.update()
+        #expect(resetItem.isEnabled)
+        #expect(storageSubmenu.items.first?.title.contains(customDir.lastPathComponent) == true)
+
+        // Pinning a disconnected display ID surfaces a clear Disconnected Display entry.
+        settingsStore.displaySelection = .fixed(999_999)
+        appDelegate.menuNeedsUpdate(displaySubmenu)
+        displaySubmenu.update()
+        let disconnectedItem = displaySubmenu.items.first { $0.title == "Disconnected Display" }
+        #expect(disconnectedItem != nil)
+        #expect(disconnectedItem?.state == .on)
+    }
+
     private func makePanel() -> NotchPanel {
         NotchPanel(
             contentRect: .zero,

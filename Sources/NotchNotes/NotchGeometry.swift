@@ -14,6 +14,15 @@ struct DisplayOption: Identifiable, Equatable {
     let name: String
 }
 
+struct DisplayMetrics: Equatable, Sendable {
+    let displayID: CGDirectDisplayID
+    let frame: NSRect
+    let visibleFrame: NSRect
+    let measuredNotchSize: NSSize
+    let isBuiltIn: Bool
+    let isMain: Bool
+}
+
 extension NSScreen {
     var displayID: CGDirectDisplayID? {
         guard let number = deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
@@ -44,22 +53,110 @@ extension NSScreen {
 
         return NSSize(width: notchWidth, height: safeAreaInsets.top)
     }
+
+    var displayMetrics: DisplayMetrics? {
+        guard let displayID else { return nil }
+        return DisplayMetrics(
+            displayID: displayID,
+            frame: frame,
+            visibleFrame: visibleFrame,
+            measuredNotchSize: measuredNotchSize,
+            isBuiltIn: isBuiltInDisplay,
+            isMain: self == NSScreen.main
+        )
+    }
 }
 
 @MainActor
 enum NotchGeometry {
     static let fileDropTargetExtension: CGFloat = 28
 
-    static func targetScreen(preferredDisplayID: CGDirectDisplayID? = nil) -> NSScreen? {
-        if let preferredDisplayID,
-           let preferredScreen = NSScreen.screens.first(where: { $0.displayID == preferredDisplayID }) {
-            return preferredScreen
+    static func containsPoint(
+        _ point: NSPoint,
+        in rect: NSRect,
+        inclusiveMaxEdge: Bool = true
+    ) -> Bool {
+        if !inclusiveMaxEdge {
+            return rect.contains(point)
+        }
+        return point.x >= rect.minX
+            && point.x <= rect.maxX
+            && point.y >= rect.minY
+            && point.y <= rect.maxY
+    }
+
+    static func screenContaining(
+        point: NSPoint,
+        in displays: [DisplayMetrics]
+    ) -> DisplayMetrics? {
+        guard !displays.isEmpty else { return nil }
+
+        if let strictMatch = displays.first(where: { $0.frame.contains(point) }) {
+            return strictMatch
         }
 
-        return NSScreen.screens.first(where: \.isBuiltInDisplay)
-            ?? NSScreen.screens.first { $0.measuredNotchSize != .zero }
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
+        if let edgeMatch = displays.first(where: { containsPoint(point, in: $0.frame, inclusiveMaxEdge: true) }) {
+            return edgeMatch
+        }
+
+        return displays.min { lhs, rhs in
+            squaredDistance(from: point, to: lhs.frame) < squaredDistance(from: point, to: rhs.frame)
+        }
+    }
+
+    static func resolveDisplay(
+        in displays: [DisplayMetrics],
+        selection: DisplaySelection,
+        pointerLocation: NSPoint? = nil
+    ) -> DisplayMetrics? {
+        guard !displays.isEmpty else { return nil }
+
+        switch selection {
+        case let .fixed(displayID):
+            if let matched = displays.first(where: { $0.displayID == displayID }) {
+                return matched
+            }
+            return displays.first(where: \.isBuiltIn)
+                ?? displays.first(where: { $0.measuredNotchSize != .zero })
+                ?? pointerLocation.flatMap { screenContaining(point: $0, in: displays) }
+                ?? displays.first(where: \.isMain)
+                ?? displays.first
+
+        case .followPointer:
+            if let pointerLocation,
+               let pointerDisplay = screenContaining(point: pointerLocation, in: displays) {
+                return pointerDisplay
+            }
+            return displays.first(where: \.isMain)
+                ?? displays.first(where: \.isBuiltIn)
+                ?? displays.first(where: { $0.measuredNotchSize != .zero })
+                ?? displays.first
+        }
+    }
+
+    static func targetScreen(
+        selection: DisplaySelection,
+        pointerLocation: NSPoint? = nil
+    ) -> NSScreen? {
+        let screens = NSScreen.screens
+        let metrics = screens.compactMap(\.displayMetrics)
+        if let resolved = resolveDisplay(
+            in: metrics,
+            selection: selection,
+            pointerLocation: pointerLocation ?? NSEvent.mouseLocation
+        ), let matchedScreen = screens.first(where: { $0.displayID == resolved.displayID }) {
+            return matchedScreen
+        }
+
+        return NSScreen.main ?? screens.first
+    }
+
+    static func targetScreen(
+        preferredDisplayID: CGDirectDisplayID? = nil,
+        pointerLocation: NSPoint? = nil
+    ) -> NSScreen? {
+        let selection: DisplaySelection = preferredDisplayID.map(DisplaySelection.fixed) ?? .followPointer
+        return targetScreen(selection: selection, pointerLocation: pointerLocation)
     }
 
     static func displayOptions(language: AppLanguage = .english) -> [DisplayOption] {
@@ -80,20 +177,67 @@ enum NotchGeometry {
         }
     }
 
-    static func layout(for screen: NSScreen?) -> NotchLayout {
+    static func layout(
+        for screen: NSScreen?,
+        sizePreference: DrawerSizePreference = .defaultPreference
+    ) -> NotchLayout {
         let screenFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visibleFrame = screen?.visibleFrame ?? screenFrame
         let measured = screen?.measuredNotchSize ?? .zero
+        return layout(
+            screenFrame: screenFrame,
+            visibleFrame: visibleFrame,
+            measuredNotchSize: measured,
+            sizePreference: sizePreference
+        )
+    }
+
+    static func layout(
+        screenFrame: NSRect,
+        visibleFrame: NSRect? = nil,
+        measuredNotchSize: NSSize = .zero,
+        sizePreference: DrawerSizePreference = .defaultPreference
+    ) -> NotchLayout {
         let fallbackNotch = NSSize(width: 210, height: 32)
-        let notch = measured == .zero ? fallbackNotch : measured
+        let notch = measuredNotchSize == .zero ? fallbackNotch : measuredNotchSize
 
         let compactWidth = min(max(notch.width - 6, 182), 238)
         // A measured notch is the source of truth for the activation boundary.
         // Only screens without notch metrics use the compact fallback target.
-        let compactHeight = measured == .zero
+        let compactHeight = measuredNotchSize == .zero
             ? min(max(fallbackNotch.height, 32), 38)
             : min(notch.height, 38)
-        let expandedWidth = min(max(notch.width + 220, 480), 540, screenFrame.width - 36)
-        let expandedHeight = min(max(notch.height + 374, 408), screenFrame.height - 84)
+
+        let desiredWidth: CGFloat
+        let desiredHeight: CGFloat
+        switch sizePreference.preset {
+        case .small:
+            desiredWidth = DrawerSizePreset.small.referenceSize?.width ?? 420
+            desiredHeight = DrawerSizePreset.small.referenceSize?.height ?? 340
+        case .medium:
+            desiredWidth = min(max(notch.width + 220, 480), 540)
+            desiredHeight = max(notch.height + 374, 408)
+        case .large:
+            desiredWidth = DrawerSizePreset.large.referenceSize?.width ?? 620
+            desiredHeight = DrawerSizePreset.large.referenceSize?.height ?? 540
+        case .custom:
+            desiredWidth = DrawerSizeBounds.clampWidth(sizePreference.customSize.width)
+            desiredHeight = DrawerSizeBounds.clampHeight(sizePreference.customSize.height)
+        }
+
+        let effectiveVisibleFrame = visibleFrame ?? screenFrame
+        let maxAvailableWidth = max(screenFrame.width - 36, compactWidth)
+        let heightAboveDock = screenFrame.maxY - effectiveVisibleFrame.minY - 16
+        // Ensure the clamped floor can fit the tab bar, minimum editor area, and file shelf
+        // without exceeding the physical screen height.
+        let minimumContentHeight = min(compactHeight + 228, screenFrame.height)
+        let maxAvailableHeight = max(
+            min(screenFrame.height - 84, heightAboveDock),
+            minimumContentHeight
+        )
+
+        let expandedWidth = min(desiredWidth, maxAvailableWidth)
+        let expandedHeight = min(desiredHeight, maxAvailableHeight)
 
         return NotchLayout(
             notchSize: notch,
@@ -102,6 +246,14 @@ enum NotchGeometry {
             compactTopOffset: 0,
             expandedTopOffset: 0
         )
+    }
+
+    private static func squaredDistance(from point: NSPoint, to rect: NSRect) -> CGFloat {
+        let clampedX = min(max(point.x, rect.minX), rect.maxX)
+        let clampedY = min(max(point.y, rect.minY), rect.maxY)
+        let dx = point.x - clampedX
+        let dy = point.y - clampedY
+        return dx * dx + dy * dy
     }
 
     static func activationFrame(for layout: NotchLayout, in screenFrame: NSRect) -> NSRect {

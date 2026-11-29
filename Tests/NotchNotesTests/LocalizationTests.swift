@@ -221,4 +221,94 @@ final class LocalizationTests: XCTestCase {
         let chineseLangItem = try XCTUnwrap(chineseStatusMenu.items.first { $0.title == "语言" }?.submenu?.items.first { $0.title == "简体中文" })
         XCTAssertEqual(chineseLangItem.state, .on)
     }
+
+    func testWindowSizeStorageAndMultiDisplayStringsHaveCompleteEnglishAndChinesePairs() throws {
+        let en = AppStrings(language: .english)
+        let zh = AppStrings(language: .chinese)
+
+        // Window size localization
+        XCTAssertEqual(en.windowSizeMenuTitle, "Window Size")
+        XCTAssertEqual(zh.windowSizeMenuTitle, "窗口大小")
+        for preset in DrawerSizePreset.allCases {
+            let enTitle = preset.title(for: .english)
+            let zhTitle = preset.title(for: .chinese)
+            XCTAssertFalse(enTitle.isEmpty)
+            XCTAssertFalse(zhTitle.isEmpty)
+            XCTAssertNotEqual(enTitle, zhTitle)
+        }
+        let customPref = DrawerSizePreference(preset: .custom, customSize: NSSize(width: 640, height: 480))
+        XCTAssertEqual(en.drawerSizeSummary(customPref), "Custom (640×480)")
+        XCTAssertEqual(zh.drawerSizeSummary(customPref), "自定义 (640×480)")
+        XCTAssertNotEqual(en.customWindowSizeTitle, zh.customWindowSizeTitle)
+        XCTAssertNotEqual(en.customWindowSizeMessage, zh.customWindowSizeMessage)
+        XCTAssertNotEqual(en.invalidWindowSizeTitle, zh.invalidWindowSizeTitle)
+        XCTAssertNotEqual(en.invalidWindowSizeMessage, zh.invalidWindowSizeMessage)
+        XCTAssertNotEqual(en.widthLabel, zh.widthLabel)
+        XCTAssertNotEqual(en.heightLabel, zh.heightLabel)
+        XCTAssertNotEqual(en.apply, zh.apply)
+        XCTAssertNotEqual(en.cancel, zh.cancel)
+
+        // Multi-display auto-follow localization
+        XCTAssertEqual(en.displayMenuTitle, "Display")
+        XCTAssertEqual(zh.displayMenuTitle, "显示器")
+        XCTAssertEqual(en.automaticDisplay, "Automatic (Follow Pointer)")
+        XCTAssertEqual(zh.automaticDisplay, "自动（跟随鼠标）")
+        XCTAssertEqual(en.disconnectedDisplay, "Disconnected Display")
+        XCTAssertEqual(zh.disconnectedDisplay, "已断开的显示器")
+
+        // Storage location localization & all error variants
+        XCTAssertEqual(en.storageLocationMenuTitle, "Storage Location")
+        XCTAssertEqual(zh.storageLocationMenuTitle, "文档保存位置")
+        XCTAssertEqual(en.revealStorageInFinder, "Show in Finder")
+        XCTAssertEqual(zh.revealStorageInFinder, "在访达中显示")
+        XCTAssertEqual(zh.showInFinder, zh.revealStorageInFinder)
+        XCTAssertEqual(en.showInFinder, en.revealStorageInFinder)
+        XCTAssertEqual(en.changeStorageLocation, "Change Location…")
+        XCTAssertEqual(zh.changeStorageLocation, "更改保存位置…")
+        XCTAssertEqual(en.resetStorageLocation, "Reset to Default")
+        XCTAssertEqual(zh.resetStorageLocation, "恢复默认位置")
+        XCTAssertNotEqual(
+            en.storageLocationLoadedExistingMessage(directoryPath: "~/Notes", noteCount: 2, previousDirectoryPath: "~/Old"),
+            zh.storageLocationLoadedExistingMessage(directoryPath: "~/Notes", noteCount: 2, previousDirectoryPath: "~/Old")
+        )
+
+        let storageErrors: [StorageDirectoryError] = [
+            .notADirectory("/tmp/file"),
+            .cannotCreateDirectory("/tmp/dir", "Permission denied"),
+            .notWritable("/tmp/ro"),
+            .corruptedArchive("/tmp/notes.json"),
+            .defaultDirectoryUnavailable,
+            .migrationFailed("Disk full")
+        ]
+        for error in storageErrors {
+            let enMsg = en.storageDirectoryErrorMessage(error)
+            let zhMsg = zh.storageDirectoryErrorMessage(error)
+            XCTAssertFalse(enMsg.isEmpty)
+            XCTAssertFalse(zhMsg.isEmpty)
+            XCTAssertNotEqual(enMsg, zhMsg)
+        }
+
+        // Verify AppDelegate status menu contains localized submenus in both languages.
+        let suiteName = "NotchNotesTests.NewMenusLocale.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removeTestSuiteAndPlist(named: suiteName) }
+
+        let settingsStore = AppSettingsStore(
+            defaults: defaults,
+            sleepDisabledState: { false },
+            preferredLanguages: ["en-US"]
+        )
+        let appDelegate = AppDelegate()
+        appDelegate.settingsStoreOverrideForTesting = settingsStore
+
+        let enMenu = appDelegate.makeStatusContextMenu(language: .english)
+        XCTAssertNotNil(enMenu.items.first { $0.title == "Window Size" })
+        XCTAssertNotNil(enMenu.items.first { $0.title == "Display" })
+        XCTAssertNotNil(enMenu.items.first { $0.title == "Storage Location" })
+
+        let zhMenu = appDelegate.makeStatusContextMenu(language: .chinese)
+        XCTAssertNotNil(zhMenu.items.first { $0.title == "窗口大小" })
+        XCTAssertNotNil(zhMenu.items.first { $0.title == "显示器" })
+        XCTAssertNotNil(zhMenu.items.first { $0.title == "文档保存位置" })
+    }
 }

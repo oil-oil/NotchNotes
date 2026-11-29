@@ -7,6 +7,7 @@ final class NotebookWorkspaceState: ObservableObject {
     @Published var isShelfDropTargeted = false
     @Published var isDraggingShelfItem = false
     @Published var isPreviewingShelfItem = false
+    @Published var isPresentingModalPanel = false
 }
 
 @MainActor

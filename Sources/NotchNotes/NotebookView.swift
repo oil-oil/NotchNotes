@@ -3,6 +3,51 @@ import MarkdownEngine
 import NotchNotesCore
 import SwiftUI
 
+struct NotebookContentLayoutMetrics: Equatable {
+    static let contentHorizontalPadding: CGFloat = 18
+    static let contentBottomPadding: CGFloat = 12
+    static let toolbarHeight: CGFloat = 30
+    static let editorSpacing: CGFloat = 8
+    static let fileShelfHeight: CGFloat = 72
+    static let shelfSpacing: CGFloat = 8
+    static let markdownToolbarHeight: CGFloat = 38
+    static let markdownSeparatorHeight: CGFloat = 1
+    static let minimumEditorPanelHeight: CGFloat = 96
+    static let minimumTextEditorHeight: CGFloat = 57
+
+    let toolbarTopPadding: CGFloat
+    let noteEditorPanelSize: CGSize
+    let textEditorHeight: CGFloat
+    let totalRequiredHeight: CGFloat
+
+    init(layout: NotchLayout, isFileShelfVisible: Bool) {
+        let topPadding = layout.compactSize.height + 2
+        let shelfContribution = isFileShelfVisible ? (Self.fileShelfHeight + Self.shelfSpacing) : 0
+        let availablePanelHeight = layout.expandedSize.height
+            - topPadding
+            - Self.contentBottomPadding
+            - Self.toolbarHeight
+            - Self.editorSpacing
+            - shelfContribution
+        let panelHeight = max(availablePanelHeight, Self.minimumEditorPanelHeight)
+        let editorHeight = max(
+            panelHeight - Self.markdownToolbarHeight - Self.markdownSeparatorHeight,
+            Self.minimumTextEditorHeight
+        )
+        let panelWidth = layout.expandedSize.width - Self.contentHorizontalPadding * 2
+
+        self.toolbarTopPadding = topPadding
+        self.noteEditorPanelSize = CGSize(width: panelWidth, height: panelHeight)
+        self.textEditorHeight = editorHeight
+        self.totalRequiredHeight = topPadding
+            + Self.toolbarHeight
+            + Self.editorSpacing
+            + max(panelHeight, editorHeight + Self.markdownSeparatorHeight + Self.markdownToolbarHeight)
+            + shelfContribution
+            + Self.contentBottomPadding
+    }
+}
+
 @MainActor
 final class DrawerState: ObservableObject {
     @Published var isExpanded = false
@@ -82,9 +127,11 @@ struct NotebookView: View {
                         store: store,
                         settingsStore: settingsStore,
                         imageStore: imageStore,
+                        workspaceState: workspaceState,
                         editorInteractionState: editorInteractionState,
                         slashSession: slashSession,
-                        size: noteEditorSize
+                        size: noteEditorSize,
+                        drawerSize: layout.expandedSize
                     )
                     .frame(width: noteEditorSize.width, height: noteEditorSize.height)
                     .background(Color(red: 0.06, green: 0.06, blue: 0.07))
@@ -163,19 +210,12 @@ struct NotebookView: View {
         return min(max((progress - 0.42) / 0.34, 0), 1)
     }
 
+    private var contentMetrics: NotebookContentLayoutMetrics {
+        NotebookContentLayoutMetrics(layout: layout, isFileShelfVisible: isFileShelfVisible)
+    }
+
     private var noteEditorSize: CGSize {
-        CGSize(
-            width: layout.expandedSize.width - contentHorizontalPadding * 2,
-            height: max(
-                layout.expandedSize.height
-                    - toolbarTopPadding
-                    - contentBottomPadding
-                    - toolbarHeight
-                    - editorSpacing
-                    - (isFileShelfVisible ? fileShelfHeight + shelfSpacing : 0),
-                180
-            )
-        )
+        contentMetrics.noteEditorPanelSize
     }
 
     private var fileShelfSize: CGSize {
@@ -186,15 +226,15 @@ struct NotebookView: View {
     }
 
     private var toolbarTopPadding: CGFloat {
-        layout.compactSize.height + 2
+        contentMetrics.toolbarTopPadding
     }
 
     private var contentHorizontalPadding: CGFloat {
-        18
+        NotebookContentLayoutMetrics.contentHorizontalPadding
     }
 
     private var contentBottomPadding: CGFloat {
-        12
+        NotebookContentLayoutMetrics.contentBottomPadding
     }
 
     private var tabControlWidth: CGFloat {
@@ -202,19 +242,19 @@ struct NotebookView: View {
     }
 
     private var toolbarHeight: CGFloat {
-        30
+        NotebookContentLayoutMetrics.toolbarHeight
     }
 
     private var editorSpacing: CGFloat {
-        8
+        NotebookContentLayoutMetrics.editorSpacing
     }
 
     private var fileShelfHeight: CGFloat {
-        72
+        NotebookContentLayoutMetrics.fileShelfHeight
     }
 
     private var shelfSpacing: CGFloat {
-        8
+        NotebookContentLayoutMetrics.shelfSpacing
     }
 
     private var isFileShelfVisible: Bool {
@@ -238,7 +278,10 @@ struct NotebookView: View {
 }
 
 private struct SettingsMenu: View {
+    @ObservedObject var store: NoteStore
     @ObservedObject var settingsStore: AppSettingsStore
+    @ObservedObject var workspaceState: NotebookWorkspaceState
+    let currentExpandedSize: NSSize
     @State private var isHovering = false
     @State private var cliAlertTitle = ""
     @State private var cliAlertMessage: String?
@@ -268,46 +311,129 @@ private struct SettingsMenu: View {
             }
 
             Divider()
-            Text(strings.displayHeader(selectedDisplayTitle))
 
-            Button {
-                settingsStore.selectedDisplayID = nil
+            Menu {
+                ForEach([DrawerSizePreset.small, .medium, .large]) { preset in
+                    Button {
+                        settingsStore.drawerSizePreset = preset
+                    } label: {
+                        Label(
+                            strings.drawerSizePresetMenuItem(preset),
+                            systemImage: settingsStore.drawerSizePreset == preset
+                                ? "checkmark"
+                                : preset.systemImage
+                        )
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    SettingsDialogCoordinator.promptCustomWindowSize(
+                        settingsStore: settingsStore,
+                        currentExpandedSize: currentExpandedSize,
+                        workspaceState: workspaceState
+                    )
+                } label: {
+                    let title = settingsStore.drawerSizePreset == .custom
+                        ? strings.customWindowSizeActiveMenuItem(
+                            width: settingsStore.customDrawerWidth,
+                            height: settingsStore.customDrawerHeight
+                        )
+                        : strings.customWindowSizeMenuItem
+                    Label(
+                        title,
+                        systemImage: settingsStore.drawerSizePreset == .custom
+                            ? "checkmark"
+                            : DrawerSizePreset.custom.systemImage
+                    )
+                }
             } label: {
                 Label(
-                    strings.automaticDisplay,
-                    systemImage: settingsStore.selectedDisplayID == nil
-                        ? "checkmark"
-                        : "rectangle.on.rectangle"
+                    strings.windowSizeHeader(strings.drawerSizeSummary(settingsStore.drawerSizePreference)),
+                    systemImage: "aspectratio"
                 )
             }
 
-            ForEach(NotchGeometry.displayOptions(language: language)) { display in
+            Menu {
                 Button {
-                    settingsStore.selectedDisplayID = display.id
+                    settingsStore.displaySelection = .followPointer
                 } label: {
                     Label(
-                        display.name,
-                        systemImage: settingsStore.selectedDisplayID == display.id
+                        strings.automaticDisplay,
+                        systemImage: settingsStore.displaySelection == .followPointer
                             ? "checkmark"
-                            : "display"
+                            : "rectangle.on.rectangle"
                     )
                 }
+
+                ForEach(NotchGeometry.displayOptions(language: language)) { display in
+                    Button {
+                        settingsStore.displaySelection = .fixed(display.id)
+                    } label: {
+                        Label(
+                            display.name,
+                            systemImage: settingsStore.displaySelection == .fixed(display.id)
+                                ? "checkmark"
+                                : "display"
+                        )
+                    }
+                }
+            } label: {
+                Label(strings.displayHeader(selectedDisplayTitle), systemImage: "display")
             }
 
-            Divider()
-            Text(strings.languageHeader)
-
-            ForEach(AppLanguage.allCases) { option in
-                Button {
-                    settingsStore.language = option
-                } label: {
-                    Label(
-                        option.nativeDisplayName,
-                        systemImage: language == option
-                            ? "checkmark"
-                            : "globe"
-                    )
+            Menu {
+                if !store.displayStoragePath.isEmpty {
+                    Text(strings.storageLocationPathHeader(store.displayStoragePath))
+                    Divider()
                 }
+
+                Button {
+                    SettingsDialogCoordinator.revealStorageLocation(in: store)
+                } label: {
+                    Label(strings.revealStorageInFinder, systemImage: "folder")
+                }
+
+                Button {
+                    SettingsDialogCoordinator.chooseStorageLocation(
+                        store: store,
+                        settingsStore: settingsStore,
+                        workspaceState: workspaceState
+                    )
+                } label: {
+                    Label(strings.changeStorageLocation, systemImage: "folder.badge.gearshape")
+                }
+
+                Button {
+                    SettingsDialogCoordinator.resetStorageLocation(
+                        store: store,
+                        settingsStore: settingsStore,
+                        workspaceState: workspaceState
+                    )
+                } label: {
+                    Label(strings.resetStorageLocation, systemImage: "arrow.counterclockwise")
+                }
+                .disabled(!store.isUsingCustomStorageDirectory)
+            } label: {
+                Label(strings.storageLocationMenuTitle, systemImage: "folder")
+            }
+
+            Menu {
+                ForEach(AppLanguage.allCases) { option in
+                    Button {
+                        settingsStore.language = option
+                    } label: {
+                        Label(
+                            option.nativeDisplayName,
+                            systemImage: language == option
+                                ? "checkmark"
+                                : "globe"
+                        )
+                    }
+                }
+            } label: {
+                Label(strings.languageHeader, systemImage: "globe")
             }
 
             Divider()
@@ -430,11 +556,13 @@ private struct SettingsMenu: View {
     private var selectedDisplayTitle: String {
         let language = settingsStore.language
         let strings = AppStrings(language: language)
-        guard let selectedDisplayID = settingsStore.selectedDisplayID,
-              let display = NotchGeometry.displayOptions(language: language).first(where: {
-                  $0.id == selectedDisplayID
-              }) else {
+        guard let selectedDisplayID = settingsStore.selectedDisplayID else {
             return strings.automaticDisplay
+        }
+        guard let display = NotchGeometry.displayOptions(language: language).first(where: {
+            $0.id == selectedDisplayID
+        }) else {
+            return strings.disconnectedDisplay
         }
 
         return display.name
@@ -604,12 +732,14 @@ struct MarkdownEditorPanel: View {
     @ObservedObject var store: NoteStore
     @ObservedObject var settingsStore: AppSettingsStore
     let imageStore: LocalImageStore
+    @ObservedObject var workspaceState: NotebookWorkspaceState
     let editorInteractionState: EditorInteractionState
     @ObservedObject var slashSession: SlashCommandSession
     let size: CGSize
+    let drawerSize: NSSize
 
-    private let toolbarHeight: CGFloat = 38
-    private let separatorHeight: CGFloat = 1
+    private let toolbarHeight: CGFloat = NotebookContentLayoutMetrics.markdownToolbarHeight
+    private let separatorHeight: CGFloat = NotebookContentLayoutMetrics.markdownSeparatorHeight
 
     var body: some View {
         VStack(spacing: 0) {
@@ -628,8 +758,11 @@ struct MarkdownEditorPanel: View {
                 .frame(width: size.width, height: separatorHeight)
 
             MarkdownShortcutToolbar(
+                store: store,
                 settingsStore: settingsStore,
-                editorInteractionState: editorInteractionState
+                workspaceState: workspaceState,
+                editorInteractionState: editorInteractionState,
+                drawerSize: drawerSize
             )
                 .frame(width: size.width, height: toolbarHeight)
                 .background(Color(red: 0.055, green: 0.055, blue: 0.065))
@@ -637,13 +770,19 @@ struct MarkdownEditorPanel: View {
     }
 
     private var editorHeight: CGFloat {
-        max(size.height - toolbarHeight - separatorHeight, 120)
+        max(
+            size.height - toolbarHeight - separatorHeight,
+            NotebookContentLayoutMetrics.minimumTextEditorHeight
+        )
     }
 }
 
 struct MarkdownShortcutToolbar: View {
+    @ObservedObject var store: NoteStore
     @ObservedObject var settingsStore: AppSettingsStore
+    @ObservedObject var workspaceState: NotebookWorkspaceState
     let editorInteractionState: EditorInteractionState
+    let drawerSize: NSSize
 
     var body: some View {
         HStack(alignment: .center, spacing: 4) {
@@ -664,7 +803,12 @@ struct MarkdownShortcutToolbar: View {
             KeepAwakeButton(settingsStore: settingsStore)
                 .fixedSize()
 
-            SettingsMenu(settingsStore: settingsStore)
+            SettingsMenu(
+                store: store,
+                settingsStore: settingsStore,
+                workspaceState: workspaceState,
+                currentExpandedSize: drawerSize
+            )
                 .fixedSize()
         }
         .frame(maxHeight: .infinity, alignment: .center)
@@ -1056,7 +1200,11 @@ struct MarkdownNoteEditor: View {
                 fontMultipliers: [1.45, 1.26, 1.12, 1.0, 0.94, 0.88],
                 topSpacingEm: [0.28, 0.24, 0.20, 0.16, 0.12, 0.10]
             ),
-            imageEmbed: ImageEmbedStyle(fallbackMaxWidth: 440, paragraphSpacing: 6, imageGap: 6),
+            imageEmbed: ImageEmbedStyle(
+                fallbackMaxWidth: max(240, editorSize.width - 24),
+                paragraphSpacing: 6,
+                imageGap: 6
+            ),
             overscroll: OverscrollPolicy(percent: 0, maxPoints: 0, minPoints: 0),
             dragSelection: DragSelectionPolicy(movementThreshold: 8, edgeTriggerDistance: 8, scrollStepPerTick: 4, ticksPerSecond: 30),
             scrollers: .vertical,

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SleepGuardCore
 import XCTest
@@ -35,6 +36,99 @@ final class AppSettingsStoreTests: XCTestCase {
 
         store.selectedDisplayID = nil
         XCTAssertNil(defaults.object(forKey: "notchNotes.selectedDisplayID"))
+    }
+
+    func testDisplaySelectionBridgesFollowPointerAndFixedDisplayID() {
+        let defaults = makeDefaults()
+        let store = AppSettingsStore(defaults: defaults, sleepDisabledState: { false })
+
+        XCTAssertEqual(store.displaySelection, .followPointer)
+        XCTAssertNil(store.selectedDisplayID)
+
+        store.displaySelection = .fixed(4242)
+        XCTAssertEqual(store.selectedDisplayID, 4242)
+        XCTAssertEqual(store.displaySelection, .fixed(4242))
+
+        let restored = AppSettingsStore(defaults: defaults, sleepDisabledState: { false })
+        XCTAssertEqual(restored.displaySelection, .fixed(4242))
+
+        restored.displaySelection = .followPointer
+        XCTAssertNil(restored.selectedDisplayID)
+        XCTAssertEqual(restored.displaySelection, .followPointer)
+    }
+
+    func testDrawerSizePresetAndCustomDimensionsPersistAndClamp() {
+        let defaults = makeDefaults()
+        let store = AppSettingsStore(defaults: defaults, sleepDisabledState: { false })
+
+        XCTAssertEqual(store.drawerSizePreset, .medium)
+        XCTAssertEqual(store.customDrawerWidth, DrawerSizeBounds.defaultCustomWidth)
+        XCTAssertEqual(store.customDrawerHeight, DrawerSizeBounds.defaultCustomHeight)
+
+        store.drawerSizePreset = .large
+        let restoredLarge = AppSettingsStore(defaults: defaults, sleepDisabledState: { false })
+        XCTAssertEqual(restoredLarge.drawerSizePreset, .large)
+
+        restoredLarge.setCustomDrawerSize(width: 680, height: 520)
+        XCTAssertEqual(restoredLarge.drawerSizePreset, .custom)
+        XCTAssertEqual(restoredLarge.customDrawerWidth, 680)
+        XCTAssertEqual(restoredLarge.customDrawerHeight, 520)
+
+        let restoredCustom = AppSettingsStore(defaults: defaults, sleepDisabledState: { false })
+        XCTAssertEqual(restoredCustom.drawerSizePreset, .custom)
+        XCTAssertEqual(restoredCustom.customDrawerWidth, 680)
+        XCTAssertEqual(restoredCustom.customDrawerHeight, 520)
+
+        // Out-of-bounds values clamp cleanly to safe limits.
+        restoredCustom.setCustomDrawerSize(width: 120, height: 9999)
+        XCTAssertEqual(restoredCustom.customDrawerWidth, DrawerSizeBounds.minWidth)
+        XCTAssertEqual(restoredCustom.customDrawerHeight, DrawerSizeBounds.maxHeight)
+
+        // Corrupted persisted values fall back and clamp safely on init.
+        defaults.set("invalid-preset", forKey: "notchNotes.drawerSizePreset")
+        defaults.set(99999.0, forKey: "notchNotes.customDrawerWidth")
+        defaults.set(-50.0, forKey: "notchNotes.customDrawerHeight")
+        let recovered = AppSettingsStore(defaults: defaults, sleepDisabledState: { false })
+        XCTAssertEqual(recovered.drawerSizePreset, .medium)
+        XCTAssertEqual(recovered.customDrawerWidth, DrawerSizeBounds.maxWidth)
+        XCTAssertEqual(recovered.customDrawerHeight, DrawerSizeBounds.minHeight)
+    }
+
+    func testCustomWindowSizeParserValidatesAndClampsInput() {
+        XCTAssertEqual(
+            DrawerSizePreference.parseCustomSize(widthText: " 640 ", heightText: "480"),
+            NSSize(width: 640, height: 480)
+        )
+        XCTAssertEqual(
+            DrawerSizePreference.parseCustomSize(widthText: "700pt", heightText: "500 px"),
+            NSSize(width: 700, height: 500)
+        )
+        XCTAssertEqual(
+            DrawerSizePreference.parseCustomSize(widthText: "200", heightText: "2000"),
+            NSSize(width: DrawerSizeBounds.minWidth, height: DrawerSizeBounds.maxHeight)
+        )
+        XCTAssertNil(DrawerSizePreference.parseCustomSize(widthText: "", heightText: "480"))
+        XCTAssertNil(DrawerSizePreference.parseCustomSize(widthText: "abc", heightText: "480"))
+        XCTAssertNil(DrawerSizePreference.parseCustomSize(widthText: "0", heightText: "480"))
+        XCTAssertNil(DrawerSizePreference.parseCustomSize(widthText: "-400", heightText: "480"))
+    }
+
+    func testSetCustomDrawerSizePublishesPreferenceAtomicallyOnce() {
+        let defaults = makeDefaults()
+        let store = AppSettingsStore(defaults: defaults, sleepDisabledState: { false })
+        var received: [DrawerSizePreference] = []
+        let cancellable = store.$drawerSizePreference
+            .dropFirst()
+            .sink { received.append($0) }
+        defer { cancellable.cancel() }
+
+        store.setCustomDrawerSize(width: 640, height: 500)
+
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(
+            received.first,
+            DrawerSizePreference(preset: .custom, customSize: NSSize(width: 640, height: 500))
+        )
     }
 
     func testSleepRecoveryWaitsUntilApplicationIsVisible() async {

@@ -152,13 +152,23 @@ final class NotchNotesIPCServer {
                     text: request.text ?? "",
                     select: request.select ?? false
                 )
+                let createdIndex = max(store.tabs.count - 1, 0)
                 await store.flushAsync()
-                let newIndex = store.tabs.firstIndex(where: { $0.id == created.id }) ?? (store.tabs.count - 1)
+                if let liveIndex = store.tabs.firstIndex(where: { $0.id == created.id }) {
+                    return IPCResponse(
+                        ok: true,
+                        note: IPCPayloadBuilder.detail(
+                            for: store.tabs[liveIndex],
+                            index: liveIndex,
+                            activeTabID: store.activeTabID
+                        )
+                    )
+                }
                 return IPCResponse(
                     ok: true,
                     note: IPCPayloadBuilder.detail(
-                        for: store.tabs[newIndex],
-                        index: newIndex,
+                        for: created,
+                        index: createdIndex,
                         activeTabID: store.activeTabID
                     )
                 )
@@ -170,18 +180,27 @@ final class NotchNotesIPCServer {
                     target: request.target
                 )
                 let targetID = store.tabs[idx].id
-                _ = store.appendText(
+                let updatedFallback = store.appendText(
                     request.text ?? "",
                     to: targetID,
                     insertNewlineIfNeeded: !(request.noNewline ?? false)
-                )
+                ) ?? store.tabs[idx]
                 await store.flushAsync()
-                let updatedIdx = store.tabs.firstIndex(where: { $0.id == targetID }) ?? idx
+                if let liveIndex = store.tabs.firstIndex(where: { $0.id == targetID }) {
+                    return IPCResponse(
+                        ok: true,
+                        note: IPCPayloadBuilder.detail(
+                            for: store.tabs[liveIndex],
+                            index: liveIndex,
+                            activeTabID: store.activeTabID
+                        )
+                    )
+                }
                 return IPCResponse(
                     ok: true,
                     note: IPCPayloadBuilder.detail(
-                        for: store.tabs[updatedIdx],
-                        index: updatedIdx,
+                        for: updatedFallback,
+                        index: min(idx, max(store.tabs.count - 1, 0)),
                         activeTabID: store.activeTabID
                     )
                 )
@@ -193,14 +212,23 @@ final class NotchNotesIPCServer {
                     target: request.target
                 )
                 let targetID = store.tabs[idx].id
-                _ = store.updateText(request.text ?? "", for: targetID)
+                let updatedFallback = store.updateText(request.text ?? "", for: targetID) ?? store.tabs[idx]
                 await store.flushAsync()
-                let updatedIdx = store.tabs.firstIndex(where: { $0.id == targetID }) ?? idx
+                if let liveIndex = store.tabs.firstIndex(where: { $0.id == targetID }) {
+                    return IPCResponse(
+                        ok: true,
+                        note: IPCPayloadBuilder.detail(
+                            for: store.tabs[liveIndex],
+                            index: liveIndex,
+                            activeTabID: store.activeTabID
+                        )
+                    )
+                }
                 return IPCResponse(
                     ok: true,
                     note: IPCPayloadBuilder.detail(
-                        for: store.tabs[updatedIdx],
-                        index: updatedIdx,
+                        for: updatedFallback,
+                        index: min(idx, max(store.tabs.count - 1, 0)),
                         activeTabID: store.activeTabID
                     )
                 )

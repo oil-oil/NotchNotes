@@ -434,6 +434,49 @@ final class CLIIPCTests: XCTestCase {
         XCTAssertTrue(cleanStore.tabs.contains { $0.text == "Fresh Offline Write" })
     }
 
+    func testOfflineCLIFollowsCustomStorageDirectoryPreference() async throws {
+        let env = try makeIsolatedEnvironment()
+        let customDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchNotesCLICustom-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            env.cleanUp()
+            try? FileManager.default.removeItem(at: customDir)
+        }
+
+        // Configure custom directory via NoteStore in shared test defaults suite.
+        let store = NoteStore(defaults: env.defaults, archiveURL: env.archiveURL)
+        store.updateText("# Stored In Custom Folder")
+        store.flush()
+        _ = try store.switchStorageDirectory(to: customDir)
+
+        // Run offline CLI WITHOUT NOTCHNOTES_DATA_DIR override — it must discover customDir via defaults!
+        let envWithoutDataDirOverride: [String: String] = [
+            NoteStorage.defaultsSuiteEnvKey: env.suiteName,
+            IPCSocketSecurity.socketPathEnvKey: env.socketPath,
+            NotchNotesCLIRunner.noAutoLaunchEnvKey: "1"
+        ]
+        let added = await Task.detached {
+            NotchNotesCLIRunner.run(
+                arguments: ["add", "--text", "# Added Offline To Custom Dir", "--json"],
+                environment: envWithoutDataDirOverride,
+                currentDirectoryPath: customDir.path,
+                stdinIsTTY: true
+            )
+        }.value
+        XCTAssertEqual(added.exitCode, 0, added.stderr)
+
+        // Verify the custom directory archive received the offline CLI write.
+        let customSnapshot = try NoteStorage.readArchiveSnapshot(
+            at: customDir.appendingPathComponent("notes.json")
+        )
+        XCTAssertEqual(customSnapshot.tabs.count, 2)
+        XCTAssertTrue(customSnapshot.tabs.contains { $0.text == "# Added Offline To Custom Dir" })
+
+        // Verify the old directory was NOT touched by the CLI write.
+        let oldSnapshot = try NoteStorage.readArchiveSnapshot(at: env.archiveURL)
+        XCTAssertEqual(oldSnapshot.tabs.count, 1)
+    }
+
     private func makeIsolatedEnvironment() throws -> IsolatedCLIEnvironment {
         let shortID = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
         let socketPath = "/tmp/nn-test-\(shortID).sock"

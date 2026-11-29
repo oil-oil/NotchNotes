@@ -90,6 +90,47 @@ public enum NoteStorageError: LocalizedError, Equatable, Sendable {
     }
 }
 
+public enum StorageDirectoryError: LocalizedError, Equatable, Sendable {
+    case notADirectory(String)
+    case cannotCreateDirectory(String, String)
+    case notWritable(String)
+    case corruptedArchive(String)
+    case defaultDirectoryUnavailable
+    case migrationFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .notADirectory(path):
+            return "Selected path is not a folder: '\(path)'."
+        case let .cannotCreateDirectory(path, reason):
+            return "Could not create folder '\(path)': \(reason)"
+        case let .notWritable(path):
+            return "Folder is not writable: '\(path)'."
+        case let .corruptedArchive(path):
+            return "Existing notes file at '\(path)' could not be read and was left untouched."
+        case .defaultDirectoryUnavailable:
+            return "Could not resolve the default NotchNotes storage folder."
+        case let .migrationFailed(reason):
+            return "Could not save notes to the selected folder: \(reason)"
+        }
+    }
+}
+
+public enum StorageDirectorySwitchResult: Equatable, Sendable {
+    case unchanged(directoryURL: URL)
+    case migratedCurrentNotes(directoryURL: URL, noteCount: Int)
+    case loadedExistingNotes(directoryURL: URL, noteCount: Int, previousDirectoryURL: URL?)
+
+    public var directoryURL: URL {
+        switch self {
+        case let .unchanged(directoryURL),
+             let .migratedCurrentNotes(directoryURL, _),
+             let .loadedExistingNotes(directoryURL, _, _):
+            return directoryURL
+        }
+    }
+}
+
 public enum NoteTargetMatcher {
     public static func resolveIndex(in tabs: [NoteTab], activeTabID: UUID, target: String?) throws -> Int {
         guard !tabs.isEmpty else {
@@ -200,10 +241,18 @@ public enum NoteStorage {
     public static let activeTabIDKey = "notchNotes.activeTabID"
     public static let lastSavedAtKey = "notchNotes.lastSavedAt"
     public static let fileShelfKey = "notchNotes.fileShelf.v1"
+    public static let customDataDirectoryKey = "notchNotes.customDataDirectory"
     public static let maximumShelfItemCount = 100
 
     public static let dataDirEnvKey = "NOTCHNOTES_DATA_DIR"
     public static let defaultsSuiteEnvKey = "NOTCHNOTES_DEFAULTS_SUITE"
+
+    public static func builtInDefaultDataDirectoryURL() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("NotchNotes", isDirectory: true)
+            .standardizedFileURL
+    }
 
     public static func defaultDataDirectoryURL(
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -211,12 +260,60 @@ public enum NoteStorage {
         if let customDir = environment[dataDirEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !customDir.isEmpty {
             let expanded = (customDir as NSString).expandingTildeInPath
-            return URL(fileURLWithPath: expanded, isDirectory: true)
+            return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
         }
 
-        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first?
-            .appendingPathComponent("NotchNotes", isDirectory: true)
+        return builtInDefaultDataDirectoryURL()
+    }
+
+    public static func customDataDirectoryURL(in defaults: UserDefaults) -> URL? {
+        guard let rawPath = defaults.string(forKey: customDataDirectoryKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPath.isEmpty else {
+            return nil
+        }
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+    }
+
+    public static func setCustomDataDirectoryURL(
+        _ directoryURL: URL?,
+        in defaults: UserDefaults,
+        synchronize: Bool = false
+    ) {
+        if let directoryURL {
+            defaults.set(directoryURL.standardizedFileURL.path, forKey: customDataDirectoryKey)
+        } else {
+            defaults.removeObject(forKey: customDataDirectoryKey)
+        }
+        if synchronize {
+            _ = defaults.synchronize()
+        }
+    }
+
+    public static func activeDataDirectoryURL(
+        defaults: UserDefaults = resolveUserDefaults(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        if let envDir = environment[dataDirEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envDir.isEmpty {
+            let expanded = (envDir as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+        }
+
+        if let customDir = customDataDirectoryURL(in: defaults) {
+            return customDir
+        }
+
+        return builtInDefaultDataDirectoryURL()
+    }
+
+    public static func activeArchiveURL(
+        defaults: UserDefaults = resolveUserDefaults(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        activeDataDirectoryURL(defaults: defaults, environment: environment)?
+            .appendingPathComponent("notes.json")
     }
 
     public static func defaultArchiveURL(
@@ -224,6 +321,53 @@ public enum NoteStorage {
     ) -> URL? {
         defaultDataDirectoryURL(environment: environment)?
             .appendingPathComponent("notes.json")
+    }
+
+    public static func validateWritableDirectory(_ directoryURL: URL) throws -> URL {
+        let standardized = directoryURL.standardizedFileURL
+        var isDirectory: ObjCBool = false
+        let fileManager = FileManager.default
+
+        if fileManager.fileExists(atPath: standardized.path, isDirectory: &isDirectory) {
+            guard isDirectory.boolValue else {
+                throw StorageDirectoryError.notADirectory(standardized.path)
+            }
+        } else {
+            do {
+                try fileManager.createDirectory(at: standardized, withIntermediateDirectories: true)
+            } catch {
+                throw StorageDirectoryError.cannotCreateDirectory(
+                    standardized.path,
+                    error.localizedDescription
+                )
+            }
+        }
+
+        let probeURL = standardized.appendingPathComponent(".notch-notes-write-check-\(UUID().uuidString)")
+        do {
+            try Data("ok".utf8).write(to: probeURL, options: .atomic)
+            try? fileManager.removeItem(at: probeURL)
+        } catch {
+            try? fileManager.removeItem(at: probeURL)
+            throw StorageDirectoryError.notWritable(standardized.path)
+        }
+
+        return standardized
+    }
+
+    public static func readArchiveSnapshot(at archiveURL: URL) throws -> PersistedNotes {
+        do {
+            let data = try Data(contentsOf: archiveURL)
+            let snapshot = try JSONDecoder().decode(PersistedNotes.self, from: data)
+            guard !snapshot.tabs.isEmpty else {
+                throw StorageDirectoryError.corruptedArchive(archiveURL.path)
+            }
+            return snapshot
+        } catch let error as StorageDirectoryError {
+            throw error
+        } catch {
+            throw StorageDirectoryError.corruptedArchive(archiveURL.path)
+        }
     }
 
     public static func lockFileURL(for archiveURL: URL) -> URL {

@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import MarkdownEngine
 import XCTest
 @testable import NotchNotes
 
@@ -171,6 +173,251 @@ final class NoteStoreTests: XCTestCase {
         let truncated = store.title(for: store.activeTabID)
         XCTAssertEqual(truncated.count, 42)
         XCTAssertTrue(truncated.hasSuffix("…"))
+    }
+
+    func testSwitchStorageDirectoryMigratesCurrentNotesAndResetRestoresDefaultSafely() throws {
+        let environment = try makeEnvironment()
+        let customDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchNotesCustom-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            environment.cleanUp()
+            try? FileManager.default.removeItem(at: customDir)
+        }
+
+        let store = NoteStore(
+            defaults: environment.defaults,
+            archiveURL: environment.archiveURL
+        )
+        store.updateText("# Original Location Note\nKeep safe")
+        let firstID = store.activeTabID
+        store.addTab(text: "# Second Note", select: false)
+        store.flush()
+        XCTAssertFalse(store.isUsingCustomStorageDirectory)
+
+        // Switching to a brand-new folder migrates current notes and preserves original file.
+        let migrateResult = try store.switchStorageDirectory(to: customDir)
+        XCTAssertEqual(
+            migrateResult,
+            .migratedCurrentNotes(directoryURL: customDir.standardizedFileURL, noteCount: 2)
+        )
+        XCTAssertTrue(store.isUsingCustomStorageDirectory)
+        XCTAssertEqual(store.storageDirectoryURL, customDir.standardizedFileURL)
+        XCTAssertEqual(
+            NoteStorage.customDataDirectoryURL(in: environment.defaults),
+            customDir.standardizedFileURL
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: customDir.appendingPathComponent("notes.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: environment.archiveURL.path))
+
+        // Edits now write to the custom directory.
+        store.updateText("# Edited In Custom Folder", for: firstID)
+        store.flush()
+
+        // Re-initializing NoteStore with defaults only resolves the custom directory automatically.
+        let relaunched = NoteStore(defaults: environment.defaults)
+        XCTAssertTrue(relaunched.isUsingCustomStorageDirectory)
+        XCTAssertEqual(relaunched.storageDirectoryURL, customDir.standardizedFileURL)
+        XCTAssertEqual(relaunched.tabs.count, 2)
+        XCTAssertEqual(relaunched.tabs.first(where: { $0.id == firstID })?.text, "# Edited In Custom Folder")
+
+        // Switching to the same directory is a no-op.
+        let unchanged = try relaunched.switchStorageDirectory(to: customDir)
+        XCTAssertEqual(unchanged, .unchanged(directoryURL: customDir.standardizedFileURL))
+
+        // Resetting to default loads existing notes in default directory without overwriting custom folder!
+        let resetResult = try relaunched.resetStorageDirectoryToDefault(defaultDirectoryURL: environment.directory)
+        XCTAssertEqual(
+            resetResult,
+            .loadedExistingNotes(
+                directoryURL: environment.directory.standardizedFileURL,
+                noteCount: 2,
+                previousDirectoryURL: customDir.standardizedFileURL
+            )
+        )
+        XCTAssertFalse(relaunched.isUsingCustomStorageDirectory)
+        XCTAssertNil(NoteStorage.customDataDirectoryURL(in: environment.defaults))
+        XCTAssertEqual(relaunched.tabs.first(where: { $0.id == firstID })?.text, "# Original Location Note\nKeep safe")
+
+        // Verify custom folder's newer edits remained completely intact on disk.
+        let customArchive = try NoteStorage.readArchiveSnapshot(at: customDir.appendingPathComponent("notes.json"))
+        XCTAssertEqual(
+            customArchive.tabs.first(where: { $0.id == firstID })?.text,
+            "# Edited In Custom Folder"
+        )
+    }
+
+    func testSwitchStorageDirectoryLoadsExistingNotesWithoutOverwritingNewerDefaultsSnapshot() throws {
+        let environment = try makeEnvironment()
+        let existingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchNotesExisting-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingDir, withIntermediateDirectories: true)
+        defer {
+            environment.cleanUp()
+            try? FileManager.default.removeItem(at: existingDir)
+        }
+
+        // Seed existingDir with an older savedAt timestamp than the current store.
+        let existingTab = NoteTab(text: "# Synced From Another Mac\nImportant")
+        let olderDate = Date().addingTimeInterval(-3600)
+        let existingSnapshot = PersistedNotes(tabs: [existingTab], activeTabID: existingTab.id, savedAt: olderDate)
+        let existingData = try JSONEncoder().encode(existingSnapshot)
+        let existingArchiveURL = existingDir.appendingPathComponent("notes.json")
+        try existingData.write(to: existingArchiveURL, options: .atomic)
+
+        let store = NoteStore(
+            defaults: environment.defaults,
+            archiveURL: environment.archiveURL
+        )
+        store.updateText("# Current Local Note")
+        store.flush()
+
+        let result = try store.switchStorageDirectory(to: existingDir)
+        XCTAssertEqual(
+            result,
+            .loadedExistingNotes(
+                directoryURL: existingDir.standardizedFileURL,
+                noteCount: 1,
+                previousDirectoryURL: environment.directory.standardizedFileURL
+            )
+        )
+        XCTAssertEqual(store.tabs.count, 1)
+        XCTAssertEqual(store.text, "# Synced From Another Mac\nImportant")
+
+        // Relaunching after switching must still load existingDir's notes, not stale local defaults.
+        let relaunched = NoteStore(defaults: environment.defaults)
+        XCTAssertEqual(relaunched.text, "# Synced From Another Mac\nImportant")
+
+        // Original directory's notes remain safely saved on disk.
+        let previousSnapshot = try NoteStorage.readArchiveSnapshot(at: environment.archiveURL)
+        XCTAssertEqual(previousSnapshot.tabs.first?.text, "# Current Local Note")
+    }
+
+    func testSwitchStorageDirectoryRejectsInvalidUnwritableAndCorruptedTargetsWithoutDataLoss() throws {
+        let environment = try makeEnvironment()
+        let scratchRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchNotesErrors-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratchRoot, withIntermediateDirectories: true)
+        defer {
+            // Restore permissions before cleanup.
+            let readOnlyDir = scratchRoot.appendingPathComponent("readonly", isDirectory: true)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnlyDir.path)
+            environment.cleanUp()
+            try? FileManager.default.removeItem(at: scratchRoot)
+        }
+
+        let store = NoteStore(
+            defaults: environment.defaults,
+            archiveURL: environment.archiveURL
+        )
+        store.updateText("# Must Survive Errors")
+        store.flush()
+
+        // 1. Target path is a regular file, not a directory.
+        let regularFile = scratchRoot.appendingPathComponent("not-a-folder.txt")
+        try Data("hello".utf8).write(to: regularFile)
+        XCTAssertThrowsError(try store.switchStorageDirectory(to: regularFile)) { error in
+            XCTAssertEqual(error as? StorageDirectoryError, .notADirectory(regularFile.standardizedFileURL.path))
+        }
+        XCTAssertEqual(store.storageDirectoryURL, environment.directory.standardizedFileURL)
+        XCTAssertEqual(store.text, "# Must Survive Errors")
+
+        // 2. Target directory is read-only (not writable).
+        let readOnlyDir = scratchRoot.appendingPathComponent("readonly", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: readOnlyDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o555]
+        )
+        XCTAssertThrowsError(try store.switchStorageDirectory(to: readOnlyDir)) { error in
+            XCTAssertEqual(error as? StorageDirectoryError, .notWritable(readOnlyDir.standardizedFileURL.path))
+        }
+        XCTAssertEqual(store.storageDirectoryURL, environment.directory.standardizedFileURL)
+        XCTAssertFalse(store.isUsingCustomStorageDirectory)
+
+        // 3. Target directory contains a corrupted notes.json -> must fail and NOT overwrite it.
+        let corruptDir = scratchRoot.appendingPathComponent("corrupt", isDirectory: true)
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        let corruptArchive = corruptDir.appendingPathComponent("notes.json")
+        let corruptBytes = Data("{ not valid json".utf8)
+        try corruptBytes.write(to: corruptArchive)
+
+        XCTAssertThrowsError(try store.switchStorageDirectory(to: corruptDir)) { error in
+            XCTAssertEqual(error as? StorageDirectoryError, .corruptedArchive(corruptArchive.standardizedFileURL.path))
+        }
+        XCTAssertEqual(try Data(contentsOf: corruptArchive), corruptBytes)
+        XCTAssertEqual(store.storageDirectoryURL, environment.directory.standardizedFileURL)
+        XCTAssertEqual(store.text, "# Must Survive Errors")
+    }
+
+    func testSwitchStorageDirectoryMigratesImagesAcrossChainedCustomDirectoriesAndSurvivesRestart() throws {
+        let environment = try makeEnvironment()
+        let customA = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchNotesImgA-\(UUID().uuidString)", isDirectory: true)
+        let customB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchNotesImgB-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            environment.cleanUp()
+            try? FileManager.default.removeItem(at: customA)
+            try? FileManager.default.removeItem(at: customB)
+        }
+
+        let store = NoteStore(
+            defaults: environment.defaults,
+            archiveURL: environment.archiveURL
+        )
+        let imageStore = LocalImageStore(baseDirectoryURL: environment.directory)
+        store.onStorageDirectoryChanged = { newDir in
+            imageStore.updateBaseDirectory(newDir)
+        }
+
+        // Default -> Custom A
+        _ = try store.switchStorageDirectory(to: customA)
+
+        // Create a valid 2x2 PNG and save it into Custom A/Images.
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 2,
+            pixelsHigh: 2,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let markdownRef = try XCTUnwrap(imageStore.saveImageData(pngData, name: "diagram"))
+
+        // Extract UUID from "![[diagram|<uuid>]]".
+        let uuidString = try XCTUnwrap(
+            markdownRef.split(separator: "|").last?.replacingOccurrences(of: "]]", with: "")
+        )
+        store.updateText("# With Image\n\(markdownRef)")
+        store.flush()
+
+        // Custom A -> Custom B (empty): must migrate Images/ + manifest.json.
+        let migrateResult = try store.switchStorageDirectory(to: customB)
+        XCTAssertEqual(
+            migrateResult,
+            .migratedCurrentNotes(directoryURL: customB.standardizedFileURL, noteCount: 1)
+        )
+
+        // Simulate full app restart pointing only at Custom B.
+        let restartedImageStore = LocalImageStore(baseDirectoryURL: customB)
+        let request = EmbeddedImageRequest(name: "diagram", id: uuidString)
+        let storedURL = try XCTUnwrap(restartedImageStore.storedFileURL(for: request))
+        XCTAssertTrue(
+            storedURL.resolvingSymlinksInPath().path.hasPrefix(
+                customB.appendingPathComponent("Images", isDirectory: true).resolvingSymlinksInPath().path
+            )
+        )
+        XCTAssertNotNil(restartedImageStore.image(for: request))
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: customB.appendingPathComponent("Images/manifest.json").path
+            )
+        )
     }
 
     private func makeEnvironment() throws -> TestEnvironment {
