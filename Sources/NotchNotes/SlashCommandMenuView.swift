@@ -321,7 +321,7 @@ final class SlashCommandPopupController {
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.level = .popUpMenu
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.isMovable = false
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none

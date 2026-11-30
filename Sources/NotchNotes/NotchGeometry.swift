@@ -261,16 +261,19 @@ enum NotchGeometry {
             width: layout.notchSize.width,
             height: layout.notchSize.height
         )
-        // AppKit rounds borderless window origins to whole points. Give the window
-        // and the hit test the same horizontal bounds, including both notch edges.
+        // AppKit rounds borderless window origins and sizes to whole points.
+        // Give the window and the hit test identical whole-point bounds.
         var frame = topCenteredFrame(
             for: activationSize,
             topY: screenFrame.maxY + layout.compactTopOffset,
             in: screenFrame
         )
         let left = floor(frame.minX)
+        let bottom = floor(frame.minY)
         frame.size.width = ceil(frame.maxX) - left
+        frame.size.height = ceil(frame.maxY) - bottom
         frame.origin.x = left
+        frame.origin.y = bottom
         return frame
     }
 

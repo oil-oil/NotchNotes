@@ -14,11 +14,15 @@ final class NotchPanel: NSPanel, NSWindowDelegate {
         delegate = self
     }
 
+    private static let maxPlacementCorrectionAttempts = 3
+
     private var notchFrame: NSRect?
     private var placementCheckPending = false
+    private var placementCorrectionAttempts = 0
 
     func placeAtNotch(_ frame: NSRect) {
         notchFrame = frame
+        placementCorrectionAttempts = 0
         setFrame(frame, display: true)
     }
 
@@ -40,8 +44,11 @@ final class NotchPanel: NSPanel, NSWindowDelegate {
     }
 
     private func checkPlacementAfterLayout() {
-        guard !placementCheckPending, needsPlacementCorrection else { return }
+        guard !placementCheckPending,
+              placementCorrectionAttempts < Self.maxPlacementCorrectionAttempts,
+              needsPlacementCorrection else { return }
         placementCheckPending = true
+        placementCorrectionAttempts += 1
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             defer { self.placementCheckPending = false }
@@ -476,7 +483,7 @@ final class NotchPanelController: NSObject {
         }
         isExpanded = false
         drawerPanel.allowsKeyActivation = false
-        if drawerPanel.isKeyWindow { drawerPanel.resignKey() }
+        drawerPanel.makeFirstResponder(nil)
         isRevealedForFileDrag = false
         workspaceState.isShelfDropTargeted = false
         setDrawerExpanded(false, animated: animated)
@@ -660,10 +667,21 @@ final class NotchPanelController: NSObject {
     }
 
     @objc private func workspaceDidChangeSpace(_ notification: Notification) {
-        activeSpaceChanged(leftButtonDown: CGEventSource.buttonState(.combinedSessionState, button: .left))
+        activeSpaceChanged(
+            leftButtonDown: CGEventSource.buttonState(.combinedSessionState, button: .left),
+            drawerStillOnActiveSpace: isExpanded && drawerPanel.isVisible && drawerPanel.isOnActiveSpace
+        )
     }
 
-    func activeSpaceChanged(leftButtonDown: Bool = false, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    func activeSpaceChanged(
+        leftButtonDown: Bool = false,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        drawerStillOnActiveSpace: Bool = false
+    ) {
+        guard !isModalPanelActive else { return }
+        if drawerStillOnActiveSpace && pendingOpeningClick?.needsLanding != true {
+            return
+        }
         let reopen = pendingOpeningClick.map {
             now >= $0.time && now - ($0.lastDisplacedAt ?? $0.time) <= 0.85 && (leftButtonDown || $0.needsLanding)
         } == true && settingsStore.triggerMode == .click
@@ -706,6 +724,9 @@ final class NotchPanelController: NSObject {
         old.contentView = nil
         drawerPanel.contentView = editor
         slashPopupController.attach(to: drawerPanel)
+        old.onMouseEvent = nil
+        old.onEscape = nil
+        old.onTriggerClick = { _ in true }
         old.close()
         observePanelMouseEvents()
     }
@@ -718,7 +739,7 @@ final class NotchPanelController: NSObject {
     @discardableResult
     func handleTriggerClick(at point: NSPoint, timestamp: TimeInterval) -> Bool {
         guard !isModalPanelActive, settingsStore.triggerMode != .menuBar, isInTrigger(point), !isPointInStatusItem(point) else { return false }
-        guard timestamp > lastTriggerEvent, abs(timestamp - lastPolledDown) > 0.006 else { return true }
+        guard timestamp > lastTriggerEvent, abs(timestamp - lastPolledDown) > 0.03 else { return true }
         lastTriggerEvent = timestamp
         if startsEventMonitoring { retireDisplacedDrawer() }
         suppressHoverUntilExit = false
@@ -813,15 +834,18 @@ final class NotchPanelController: NSObject {
         }
 
         globalMouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] event in
-            guard let self, event.timestamp >= self.lastTriggerEvent else { return }
+            guard let self else { return }
             let location = self.screenLocation(for: event)
-            self.recoverTriggerPress(at: location, release: event.timestamp)
+            let isCurrentClickSequence = event.timestamp >= self.lastTriggerEvent
+            if isCurrentClickSequence {
+                self.recoverTriggerPress(at: location, release: event.timestamp)
+            }
             self.endFileDragTracking()
             self.editorInteractionState.noteGlobalMouseUp()
             self.workspaceState.isDraggingShelfItem = false
             self.resetFileDropState()
             self.finishFileDragRevealIfNeeded()
-            guard !self.isModalPanelActive, !self.isPointInStatusItem(location) else { return }
+            guard isCurrentClickSequence, !self.isModalPanelActive, !self.isPointInStatusItem(location) else { return }
             if self.isExpanded,
                !self.workspaceState.isPreviewingShelfItem,
                !self.isPointInExpandedStayRegion(location) {
@@ -1023,7 +1047,7 @@ final class NotchPanelController: NSObject {
     }
 
     private func checkFullScreenSource(at now: TimeInterval) {
-        guard let source = fullScreenSource, now >= nextSourceCheck else { return }
+        guard let source = fullScreenSource, drawerPanel.isVisible, now >= nextSourceCheck else { return }
         nextSourceCheck = now + 0.06
         // AppKit substitutes a snapshot for the primary window at the start of
         // native full-screen exit. Retire the accessory before the source Space
@@ -1041,8 +1065,12 @@ final class NotchPanelController: NSObject {
         fullScreenSource = nil
     }
 
-    private func presentedDrawerBounds() -> CGRect? {
-        windowInfo(CGWindowID(drawerPanel.windowNumber)).flatMap(bounds(of:))
+    func presentedDrawerBounds() -> CGRect? {
+        guard drawerPanel.windowNumber > 0,
+              let windowID = CGWindowID(exactly: drawerPanel.windowNumber) else {
+            return nil
+        }
+        return windowInfo(windowID).flatMap(bounds(of:))
     }
 
     private func confirmOpeningPresentation(at now: TimeInterval) {
@@ -1092,7 +1120,7 @@ final class NotchPanelController: NSObject {
             previousDownCount = count
             previousPointer = point
         }
-        if count &- previousDownCount == 1 {
+        if count != previousDownCount {
             recoverTriggerPress(at: point)
         }
         handleMouseLocation(point)
@@ -1101,13 +1129,14 @@ final class NotchPanelController: NSObject {
     private func recoverTriggerPress(at point: NSPoint, release: TimeInterval? = nil) {
         guard settingsStore.triggerMode == .click, isInTrigger(point) else { return }
         let source = CGEventSourceStateID.combinedSessionState
+        let now = ProcessInfo.processInfo.systemUptime
         let age = CGEventSource.secondsSinceLastEventType(source, eventType: .leftMouseDown)
-        let timestamp = ProcessInfo.processInfo.systemUptime - age
-        guard age < 0.35, timestamp > max(lastOutsideDown, lastTriggerEvent) + 0.006,
+        let timestamp = now - age
+        guard age < 0.35, timestamp > max(lastOutsideDown, lastTriggerEvent) + 0.03,
               CGEventSource.secondsSinceLastEventType(source, eventType: .leftMouseDragged) >= age else { return }
         if let release {
             // This up was delivered at the notch, with no drag since this down.
-            guard release + 0.006 >= timestamp else { return }
+            guard release + 0.03 >= timestamp else { return }
         } else {
             let moveAge = CGEventSource.secondsSinceLastEventType(source, eventType: .mouseMoved)
             let upAge = CGEventSource.secondsSinceLastEventType(source, eventType: .leftMouseUp)
@@ -1314,6 +1343,8 @@ final class NotchPanelController: NSObject {
         isRevealedForFileDrag = true
         rebuildContent(layout: layout)
         drawerPanel.placeAtNotch(drawerFrame(for: layout, on: screen))
+        hostingView?.layoutSubtreeIfNeeded()
+        hostingView?.displayIfNeeded()
         drawerPanel.orderFrontRegardless()
         hotPanel.orderFrontRegardless()
         setDrawerExpanded(true, animated: true)

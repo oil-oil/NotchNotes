@@ -355,7 +355,7 @@ struct NotchPanelActivationTests {
         defer { context.cleanup() }
         let controller = context.controller
         let screen = try #require(NotchGeometry.targetScreen())
-        let inside = NSPoint(x: screen.frame.midX, y: screen.frame.maxY)
+        let inside = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 1)
         let outside = NSPoint(x: screen.frame.minX, y: screen.frame.midY)
 
         controller.handleMouseLocation(outside, pressedMouseButtons: 0)
@@ -377,7 +377,7 @@ struct NotchPanelActivationTests {
         defer { context.cleanup() }
         let controller = context.controller
         let screen = try #require(NotchGeometry.targetScreen())
-        let inside = NSPoint(x: screen.frame.midX, y: screen.frame.maxY)
+        let inside = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 1)
         let outside = NSPoint(x: screen.frame.minX, y: screen.frame.midY)
 
         controller.handleMouseLocation(inside, pressedMouseButtons: 0)
@@ -397,7 +397,7 @@ struct NotchPanelActivationTests {
         defer { context.cleanup() }
         let controller = context.controller
         let screen = try #require(NotchGeometry.targetScreen())
-        let inside = NSPoint(x: screen.frame.midX, y: screen.frame.maxY)
+        let inside = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 1)
 
         controller.activeSpaceChanged()
         controller.handleMouseLocation(inside, pressedMouseButtons: 0)
@@ -415,8 +415,8 @@ struct NotchPanelActivationTests {
         defer { context.cleanup() }
         let c = context.controller
         c.appSettingsStore.triggerMode = .click
-        guard let screen = NotchGeometry.targetScreen(preferredDisplayID: c.appSettingsStore.selectedDisplayID) else { return }
-        let point = NSPoint(x: screen.frame.midX, y: screen.frame.maxY)
+        let screen = try #require(NotchGeometry.targetScreen(preferredDisplayID: c.appSettingsStore.selectedDisplayID))
+        let point = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 1)
         var t = ProcessInfo.processInfo.systemUptime - 0.2
         #expect(c.handleTriggerClick(at: point, timestamp: t))
         #expect(c.isExpanded)
@@ -440,7 +440,7 @@ struct NotchPanelActivationTests {
         let controller = context.controller
         controller.appSettingsStore.triggerMode = .click
         let screen = try #require(NotchGeometry.targetScreen())
-        let point = NSPoint(x: screen.frame.midX, y: screen.frame.maxY)
+        let point = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 1)
         let clickTime = ProcessInfo.processInfo.systemUptime - 0.1
         controller.activeSpaceChanged()
         #expect(controller.handleTriggerClick(at: point, timestamp: clickTime))
@@ -455,7 +455,7 @@ struct NotchPanelActivationTests {
         defer { context.cleanup() }
         let c = context.controller
         let screen = try #require(NotchGeometry.targetScreen())
-        let point = CGPoint(x: screen.frame.midX, y: screen.frame.maxY)
+        let point = CGPoint(x: screen.frame.midX, y: screen.frame.maxY - 1)
         for (time, held) in [(10.0, false), (20.0, true)] {
             #expect(c.handleTriggerClick(at: point, timestamp: time))
             c.activeSpaceChanged(leftButtonDown: held, now: time + 0.1)
@@ -473,7 +473,7 @@ struct NotchPanelActivationTests {
         defer { context.cleanup() }
         let c = context.controller
         let screen = try #require(NotchGeometry.targetScreen())
-        let point = CGPoint(x: screen.frame.midX, y: screen.frame.maxY)
+        let point = CGPoint(x: screen.frame.midX, y: screen.frame.maxY - 1)
         #expect(c.handleTriggerClick(at: point, timestamp: 10))
         c.recordOpeningPresentation(atNotch: true, timestamp: 10, sampledAt: 10.15)
         c.activeSpaceChanged(now: 10.2)
@@ -491,7 +491,7 @@ struct NotchPanelActivationTests {
         defer { context.cleanup() }
         let c = context.controller
         let screen = try #require(NotchGeometry.targetScreen())
-        let point = CGPoint(x: screen.frame.midX, y: screen.frame.maxY)
+        let point = CGPoint(x: screen.frame.midX, y: screen.frame.maxY - 1)
         for canceled in [false, true] {
             let t = canceled ? 20.0 : 10.0
             #expect(c.handleTriggerClick(at: point, timestamp: t))
@@ -511,7 +511,7 @@ struct NotchPanelActivationTests {
         defer { context.cleanup() }
         let c = context.controller
         let screen = try #require(NotchGeometry.targetScreen())
-        let point = CGPoint(x: screen.frame.midX, y: screen.frame.maxY)
+        let point = CGPoint(x: screen.frame.midX, y: screen.frame.maxY - 1)
         #expect(c.handleTriggerClick(at: point, timestamp: 10))
         c.activeSpaceChanged(now: 12)
         #expect(!c.isExpanded)
@@ -560,7 +560,7 @@ struct NotchPanelActivationTests {
     @Test
     func fractionalNotchEdgesAgreeWithCompactWindowBounds() {
         let layout = NotchLayout(
-            notchSize: NSSize(width: 185, height: 32), compactSize: .zero,
+            notchSize: NSSize(width: 185, height: 27.5), compactSize: .zero,
             expandedSize: .zero, compactTopOffset: 0, expandedTopOffset: 0
         )
         for origin in [NSPoint.zero, NSPoint(x: -1512, y: -982)] {
@@ -568,7 +568,8 @@ struct NotchPanelActivationTests {
             let trigger = NotchGeometry.activationFrame(for: layout, in: screen)
             #expect(trigger.minX == screen.minX + 663)
             #expect(trigger.maxX == screen.minX + 849)
-            #expect(trigger.maxY == screen.maxY && trigger.height == 32)
+            #expect(trigger.minY == screen.maxY - 28)
+            #expect(trigger.maxY == screen.maxY && trigger.height == 28)
             #expect(NotchGeometry.fileDropFrame(for: layout, in: screen).width == trigger.width)
         }
     }
@@ -582,6 +583,7 @@ struct NotchPanelActivationTests {
         for _ in 0..<2 {
             controller.expand(animated: false, activate: false)
             let panel = controller.drawerPanel
+            defer { panel.orderOut(nil) }
             panel.orderFrontRegardless()
             let expected = panel.frame
             #expect(abs(expected.maxY - screen.frame.maxY) <= 0.5)
@@ -620,6 +622,87 @@ struct NotchPanelActivationTests {
         #expect(!panel.isVisible)
         #expect(abs(panel.frame.midX - compact.midX) <= 0.5)
         #expect(panel.frame.maxY == compact.maxY && panel.frame.size == compact.size)
+    }
+
+    @Test
+    func retiredDrawerClearsCallbacksAndHandlesUnorderedWindowNumberSafely() throws {
+        let context = try makeIsolatedController(triggerMode: .click)
+        defer { context.cleanup() }
+        let controller = context.controller
+
+        // Before ordering on screen, windowNumber may be <= 0; presentedDrawerBounds must never trap.
+        _ = controller.presentedDrawerBounds()
+
+        controller.expand(animated: false, activate: false)
+        let retired = controller.drawerPanel
+        #expect(retired.onEscape != nil)
+        #expect(retired.onMouseEvent != nil)
+
+        controller.activeSpaceChanged()
+        controller.expand(animated: false, activate: false)
+        #expect(controller.drawerPanel !== retired)
+        #expect(retired.onEscape == nil)
+        #expect(retired.onMouseEvent == nil)
+        #expect(controller.isExpanded)
+
+        // Closing the active panel drops its window device (windowNumber == -1); must still return nil safely.
+        controller.drawerPanel.close()
+        #expect(controller.presentedDrawerBounds() == nil)
+    }
+
+    @Test
+    func activeSpaceChangedRespectsModalPanelAndSeparateDisplayActiveSpace() throws {
+        let context = try makeIsolatedController(triggerMode: .click)
+        defer { context.cleanup() }
+        let controller = context.controller
+
+        controller.expand(animated: false, activate: false)
+        let originalPanel = controller.drawerPanel
+
+        // Modal dialog active (e.g. Custom Window Size or Choose Storage Folder): Space change must not dismiss.
+        controller.workspaceState.isPresentingModalPanel = true
+        controller.activeSpaceChanged()
+        #expect(controller.isExpanded)
+        #expect(controller.drawerPanel === originalPanel)
+        controller.workspaceState.isPresentingModalPanel = false
+
+        // Separate display Space switch while drawer remains on its own active Space must not dismiss.
+        controller.activeSpaceChanged(drawerStillOnActiveSpace: true)
+        #expect(controller.isExpanded)
+        #expect(controller.drawerPanel === originalPanel)
+
+        // When drawer is no longer on the active Space, normal retirement occurs.
+        controller.activeSpaceChanged(drawerStillOnActiveSpace: false)
+        #expect(!controller.isExpanded)
+    }
+
+    @Test
+    func placementCorrectionStopsAfterRetryCapUntilNextPlacement() async throws {
+        let screen = try #require(NotchGeometry.targetScreen())
+        let layout = NotchGeometry.layout(for: screen)
+        let target = NotchGeometry.activationFrame(for: layout, in: screen.frame)
+        let displacedOrigin = NSPoint(x: target.minX, y: screen.frame.minY)
+        let panel = NotchPanel(previous: nil)
+        defer { panel.orderOut(nil) }
+
+        panel.placeAtNotch(target)
+        // Trigger 3 allowed corrections.
+        for _ in 0..<3 {
+            panel.setFrameOrigin(displacedOrigin)
+            for _ in 0..<20 where panel.frame != target {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(panel.frame == target)
+        }
+
+        // 4th displacement without a new placeAtNotch(_:) stops retrying to avoid unbounded loops.
+        panel.setFrameOrigin(displacedOrigin)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(panel.frame.origin == displacedOrigin)
+
+        // A fresh placeAtNotch(_:) resets the retry budget.
+        panel.placeAtNotch(target)
+        #expect(panel.frame == target)
     }
 
     private func makePanel() -> NotchPanel {
