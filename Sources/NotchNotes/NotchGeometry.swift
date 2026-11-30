@@ -261,11 +261,17 @@ enum NotchGeometry {
             width: layout.notchSize.width,
             height: layout.notchSize.height
         )
-        return topCenteredFrame(
+        // AppKit rounds borderless window origins to whole points. Give the window
+        // and the hit test the same horizontal bounds, including both notch edges.
+        var frame = topCenteredFrame(
             for: activationSize,
             topY: screenFrame.maxY + layout.compactTopOffset,
             in: screenFrame
         )
+        let left = floor(frame.minX)
+        frame.size.width = ceil(frame.maxX) - left
+        frame.origin.x = left
+        return frame
     }
 
     static func fileDropFrame(for layout: NotchLayout, in screenFrame: NSRect) -> NSRect {

@@ -94,15 +94,8 @@ struct NotebookView: View {
         }
         .frame(width: layout.expandedSize.width, height: layout.expandedSize.height, alignment: .top)
         .background(Color(red: 0.02, green: 0.02, blue: 0.025).opacity(0.98))
-        .mask(alignment: .top) {
-            TopAttachedRoundedShape(radius: cornerRadius)
-                .frame(width: revealWidth, height: revealHeight)
-        }
-        .overlay(alignment: .top) {
-            TopAttachedRoundedShape(radius: cornerRadius)
-                .stroke(.white.opacity(0.09), lineWidth: 1)
-                .frame(width: revealWidth, height: revealHeight)
-        }
+        .mask(revealShape)
+        .overlay { revealShape.stroke(.white.opacity(0.09), lineWidth: 1) }
         .contentShape(Rectangle())
         .allowsHitTesting(drawerState.isExpanded)
     }
@@ -193,16 +186,8 @@ struct NotebookView: View {
         }
     }
 
-    private var revealWidth: CGFloat {
-        interpolate(from: layout.compactSize.width, to: layout.expandedSize.width)
-    }
-
-    private var revealHeight: CGFloat {
-        interpolate(from: layout.compactSize.height, to: layout.expandedSize.height)
-    }
-
-    private var cornerRadius: CGFloat {
-        interpolate(from: 12, to: 18)
+    private var revealShape: NotchRevealShape {
+        NotchRevealShape(compact: layout.compactSize, progress: drawerState.revealProgress)
     }
 
     private var expandedContentOpacity: CGFloat {
@@ -263,10 +248,6 @@ struct NotebookView: View {
 
     private var shelfAnimation: Animation {
         .spring(response: 0.30, dampingFraction: 0.84)
-    }
-
-    private func interpolate(from start: CGFloat, to end: CGFloat) -> CGFloat {
-        start + (end - start) * drawerState.revealProgress
     }
 
     private func receiveDroppedFiles(_ urls: [URL]) -> Bool {
@@ -1213,7 +1194,27 @@ struct MarkdownNoteEditor: View {
     }
 }
 
-struct TopAttachedRoundedShape: Shape {
+/// Animate the clip inside fixed drawer bounds. Its top edge stays at the
+/// screen edge even on the first render after the editor changes windows.
+struct NotchRevealShape: Shape {
+    let compact: CGSize
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let t = min(max(progress, 0), 1)
+        let width = compact.width + (rect.width - compact.width) * t
+        let height = compact.height + (rect.height - compact.height) * t
+        let visible = CGRect(x: rect.midX - width / 2, y: rect.minY, width: width, height: height)
+        return TopAttachedRoundedShape(radius: 12 + 6 * t).path(in: visible)
+    }
+}
+
+private struct TopAttachedRoundedShape: Shape {
     let radius: CGFloat
 
     func path(in rect: CGRect) -> Path {
