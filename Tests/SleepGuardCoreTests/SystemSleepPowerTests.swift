@@ -5,11 +5,25 @@ import XCTest
 
 final class SystemSleepPowerTests: XCTestCase {
     func testRepeatedQueriesReleaseDescriptorsWithoutCallerAutoreleasePool() throws {
-        let power = SystemSleepPower(executable: URL(fileURLWithPath: "/usr/bin/true"))
-        _ = try power.isSleepDisabled() // Warm up Foundation before measuring.
-        let baseline = descriptorCount()
-        for _ in 0..<24 { _ = try power.isSleepDisabled() }
-        XCTAssertEqual(descriptorCount(), baseline)
+        try withCommand("echo 'SleepDisabled 0'") { power in
+            _ = try power.isSleepDisabled()
+            let baseline = descriptorCount()
+            for _ in 0..<24 { _ = try power.isSleepDisabled() }
+            XCTAssertEqual(descriptorCount(), baseline)
+        }
+    }
+
+    func testUnreadablePowerReportCannotConfirmRecovery() throws {
+        for script in ["exit 0", "echo 'SleepDisabled unknown'", "echo SleepDisabled",
+                       "printf 'SleepDisabled 0\\nSleepDisabled 1\\n'"] {
+            try withCommand(script) { power in
+                XCTAssertThrowsError(try power.isSleepDisabled())
+            }
+        }
+        try withCommand("printf 'Currently in use:\\n sleep 1 (sleep prevented by powerd)\\n'") { power in
+            let disabled = try power.isSleepDisabled()
+            XCTAssertFalse(disabled)
+        }
     }
 
     func testLaunchFailuresReleaseBothPipeEndsAndPreserveError() {
@@ -49,6 +63,45 @@ final class SystemSleepPowerTests: XCTestCase {
         XCTAssertEqual(kill(pid, 0), -1)
         XCTAssertEqual(errno, ESRCH)
         XCTAssertEqual(descriptorCount(), baseline)
+    }
+
+    func testQueryLargerThanPipeBufferIsDrainedBeforeExit() throws {
+        try withCommand("""
+        /usr/bin/head -c 524288 /dev/zero
+        printf '\nSleepDisabled 1\n'
+        """) { power in
+            let state = try power.isSleepDisabled()
+            XCTAssertTrue(state)
+        }
+    }
+
+    func testInheritedWriterCannotBlockReadPastDeadline() throws {
+        try withCommand("""
+        /bin/sleep 6 &
+        printf 'SleepDisabled 1\n'
+        """) { power in
+            let start = ProcessInfo.processInfo.systemUptime
+            XCTAssertThrowsError(try power.isSleepDisabled()) {
+                XCTAssertEqual(($0 as? SleepGuardFailure)?.code, .timedOut)
+            }
+            XCTAssertTrue(ProcessInfo.processInfo.systemUptime - start < SleepGuardTiming.command + 1.5)
+        }
+    }
+
+    func testUnboundedCommandOutputIsRejected() throws {
+        try withCommand("exec /usr/bin/yes") { power in
+            XCTAssertThrowsError(try power.isSleepDisabled()) {
+                XCTAssertEqual($0.localizedDescription, "The macOS power command returned too much output.")
+            }
+        }
+    }
+
+    private func withCommand(_ script: String, body: (SystemSleepPower) throws -> Void) throws {
+        let command = FileManager.default.temporaryDirectory.appendingPathComponent("power-query-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: command) }
+        try ("#!/bin/sh\n" + script + "\n").write(to: command, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
+        try body(SystemSleepPower(executable: command))
     }
 
     private func descriptorCount() -> Int {

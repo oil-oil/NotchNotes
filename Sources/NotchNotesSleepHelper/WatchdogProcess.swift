@@ -28,13 +28,13 @@ final class WatchdogProcess {
         input = writer
         output = reader
         do {
-            try awaitReply(reader: reader, expected: "READY", timeout: 4)
+            try awaitReply(reader: reader, expected: "READY", timeout: SleepGuardTiming.startupReply)
+            owner = session
+            try renew(session: session)
         } catch {
-            cleanUpAfterFailure()
+            abortSession()
             throw error
         }
-        owner = session
-        try renew(session: session)
     }
 
     func renew(session: UUID) throws {
@@ -47,10 +47,9 @@ final class WatchdogProcess {
         }
         do {
             try input.write(contentsOf: Data("\(ProcessInfo.processInfo.systemUptime)\n".utf8))
-            try awaitReply(reader: output, expected: "ALIVE", timeout: 2)
+            try awaitReply(reader: output, expected: "ALIVE", timeout: SleepGuardTiming.renewalReply)
         } catch {
-            owner = nil
-            cleanUpAfterFailure()
+            abortSession()
             throw error
         }
     }
@@ -77,7 +76,7 @@ final class WatchdogProcess {
     }
 
     func recoverIfWorkerExited() throws {
-        guard process?.isRunning != true else { return }
+        guard owner == nil || process?.isRunning != true else { return }
         owner = nil
         try finishPreviousProcess()
         try recoverAfterRestart()
@@ -96,13 +95,12 @@ final class WatchdogProcess {
         do {
             try writer.close()
             input = nil
-            try awaitReply(reader: reader, expected: "READY", timeout: 4)
-            let deadline = ProcessInfo.processInfo.systemUptime + 4
+            try awaitReply(reader: reader, expected: "READY", timeout: SleepGuardTiming.recoveryReply)
+            let deadline = ProcessInfo.processInfo.systemUptime + SleepGuardTiming.workerExit
             while child.isRunning, ProcessInfo.processInfo.systemUptime < deadline {
                 Thread.sleep(forTimeInterval: 0.02)
             }
             guard !child.isRunning else { throw SleepGuardFailure("Sleep recovery hasn’t finished yet.") }
-            child.waitUntilExit()
             guard child.terminationStatus == 0 else { throw SleepGuardFailure("Normal sleep couldn’t be restored.") }
             try finishPreviousProcess()
         } catch {
@@ -114,27 +112,27 @@ final class WatchdogProcess {
         }
     }
 
-    private func cleanUpAfterFailure() {
-        do {
-            try finishPreviousProcess()
-            try recoverAfterRestart()
-        } catch {
-            // Cleanup must not replace the error that ended the user's session.
-            // Keep the process/journal available for the daemon's next retry.
-            logger.error("Session cleanup will retry: \(error.localizedDescription, privacy: .public)")
-        }
+    private func abortSession() {
+        // Signal EOF immediately, but keep the reply end open while the worker
+        // finishes a command. Closing it here turns a late ALIVE into EPIPE.
+        // Return the original error now; the daemon timer reaps and recovers
+        // this abandoned process separately, before another session can start.
+        owner = nil
+        do { try input?.close() }
+        catch { logger.error("Lease close failed: \(error.localizedDescription, privacy: .public)") }
+        input = nil
     }
 
     private func finishPreviousProcess() throws {
-        // Closing either end must not skip cleanup of the other end or child.
-        for handle in [input, output] {
-            do { try handle?.close() }
-            catch { logger.error("Watchdog pipe close failed: \(error.localizedDescription, privacy: .public)") }
-        }
+        do { try input?.close() }
+        catch { logger.error("Watchdog input close failed: \(error.localizedDescription, privacy: .public)") }
         input = nil
-        output = nil
+        defer {
+            try? output?.close()
+            output = nil
+        }
         guard let process else { return }
-        let deadline = ProcessInfo.processInfo.systemUptime + 4
+        let deadline = ProcessInfo.processInfo.systemUptime + SleepGuardTiming.workerExit
         while process.isRunning, ProcessInfo.processInfo.systemUptime < deadline {
             Thread.sleep(forTimeInterval: 0.02)
         }
@@ -142,7 +140,7 @@ final class WatchdogProcess {
             // A stalled child cannot process EOF. Terminate only this managed
             // worker; its durable marker is recovered under the same file lock.
             kill(process.processIdentifier, SIGKILL)
-            let killDeadline = ProcessInfo.processInfo.systemUptime + 1
+            let killDeadline = ProcessInfo.processInfo.systemUptime + SleepGuardTiming.workerKill
             while process.isRunning, ProcessInfo.processInfo.systemUptime < killDeadline {
                 Thread.sleep(forTimeInterval: 0.02)
             }
@@ -150,7 +148,9 @@ final class WatchdogProcess {
                 throw SleepGuardFailure("The keep-awake watchdog is still restoring normal sleep.")
             }
         }
-        process.waitUntilExit()
+        // isRunning is false only after Foundation has observed/reaped exit.
+        // waitUntilExit() here can block a different dispatch worker's run loop
+        // indefinitely, even though this child has already exited.
         self.process = nil
     }
 
@@ -260,6 +260,9 @@ func runWatchdog(
                 descriptor.revents = 0
                 let result = poll(&descriptor, 1, 200)
                 guard result >= 0 || errno == EINTR else { return false }
+                guard idleSleepHelper.isRunning else {
+                    throw SleepGuardFailure("The macOS sleep assertion ended unexpectedly.", code: .workerExited)
+                }
                 try controller.tick()
                 if result > 0 {
                     var buffer = [UInt8](repeating: 0, count: 4096)
@@ -274,6 +277,9 @@ func runWatchdog(
                     // keep an abandoned session alive when the daemon is stalled.
                     awaitingReply = true
                     try controller.renew(session: session)
+                    guard idleSleepHelper.isRunning else {
+                        throw SleepGuardFailure("The macOS sleep assertion ended unexpectedly.", code: .workerExited)
+                    }
                     try FileHandle.standardOutput.write(contentsOf: Data("ALIVE\n".utf8))
                     awaitingReply = false
                     lastPulse = latest

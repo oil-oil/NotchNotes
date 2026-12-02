@@ -5,6 +5,7 @@ import SleepGuardCore
 
 enum SystemSleepGuardError: Error, Equatable {
     case approvalRequired
+    case helperUnreachable
     case notPackaged
     case helperLaunchFailed(String)
     case stateVerificationFailed
@@ -18,11 +19,19 @@ enum SystemSleepGuardError: Error, Equatable {
     }
 }
 
+struct SleepHelperRegistration {
+    let identity: String
+    let isReady: Bool
+    let needsApproval: Bool
+}
+
 @MainActor
 protocol SystemSleepGuardControlling: AnyObject {
     var isRunning: Bool { get }
     var requiresApproval: Bool { get }
     var onUnexpectedStop: ((SleepGuardFailure?) -> Void)? { get set }
+    var setupRegistration: SleepHelperRegistration? { get }
+    func prepareRegistration() async throws
     func start() throws
     func waitUntilReady() async throws
     func requestStop()
@@ -63,11 +72,21 @@ private final class SystemDaemonServiceAdapter: SleepDaemonServiceManaging {
     }
 }
 
-private enum SleepGuardXPCOperation: Sendable {
+private enum SleepGuardXPCOperation: String, Sendable {
+    case ping
     case begin
     case renew
     case recoverOwned
     case recoverLegacy
+
+    var timeout: TimeInterval {
+        switch self {
+        case .ping: 15
+        case .begin: SleepGuardTiming.startupRequest
+        case .renew: SleepGuardTiming.renewalRequest
+        case .recoverOwned, .recoverLegacy: SleepGuardTiming.recoveryRequest
+        }
+    }
 }
 
 // Keep NSXPCConnection block callbacks outside @MainActor so Swift 6 does not
@@ -95,6 +114,10 @@ private enum SleepGuardXPCBridge {
         completion: @escaping @MainActor @Sendable (Result<Void, Error>) -> Void
     ) {
         let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+            let cause = error as NSError
+            Logger(subsystem: SleepGuardService.identifier, category: "Client").error(
+                "XPC transport failed operation=\(operation.rawValue, privacy: .public) domain=\(cause.domain, privacy: .public) code=\(cause.code)"
+            )
             let message = error.localizedDescription
             Task { @MainActor in
                 completion(.failure(SleepGuardFailure(message)))
@@ -118,6 +141,7 @@ private enum SleepGuardXPCBridge {
         }
 
         switch operation {
+        case .ping: proxy.ping(withReply: reply)
         case .begin: proxy.begin(withReply: reply)
         case .renew: proxy.renew(withReply: reply)
         case .recoverOwned: proxy.recoverOwnedSleep(withReply: reply)
@@ -129,13 +153,15 @@ private enum SleepGuardXPCBridge {
 @MainActor
 final class SystemSleepGuard: SystemSleepGuardControlling {
     var onUnexpectedStop: ((SleepGuardFailure?) -> Void)?
-    private(set) var requiresApproval = false
+    var requiresApproval: Bool { serviceFactory().status == .requiresApproval }
     private let defaults: UserDefaults
     private let serviceFactory: @MainActor () -> any SleepDaemonServiceManaging
     private let registrationSignatureProvider: () throws -> String
     private let bundleValidator: () throws -> Void
     private var connection: NSXPCConnection?
     private var connectionID: UUID?
+    private let launchConfigurationFailed: () async -> Bool
+    private var registrationTask: Task<Void, Error>?
     private var heartbeatTask: Task<Void, Never>?
     private var isActive = false
 
@@ -147,9 +173,11 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
         defaults: UserDefaults = .standard,
         serviceFactory: (@MainActor () -> any SleepDaemonServiceManaging)? = nil,
         registrationSignatureProvider: (() throws -> String)? = nil,
-        bundleValidator: (() throws -> Void)? = nil
+        bundleValidator: (() throws -> Void)? = nil,
+        launchConfigurationFailed: @escaping () async -> Bool = { await SleepHelperLaunchStatus.configurationFailed() }
     ) {
         self.defaults = defaults
+        self.launchConfigurationFailed = launchConfigurationFailed
         self.serviceFactory = serviceFactory ?? { SystemDaemonServiceAdapter() }
         self.registrationSignatureProvider = registrationSignatureProvider ?? {
             try Self.currentRegistrationSignature()
@@ -157,6 +185,22 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
         self.bundleValidator = bundleValidator ?? {
             try Self.validateMainBundle()
         }
+    }
+
+    var setupRegistration: SleepHelperRegistration? {
+        do { try bundleValidator() } catch { return nil }
+        guard let identity = try? registrationSignatureProvider() else { return nil }
+        let status = serviceFactory().status
+        return SleepHelperRegistration(
+            identity: identity,
+            isReady: status == .enabled && defaults.string(forKey: Self.registeredSignatureKey) == identity,
+            needsApproval: status == .requiresApproval
+        )
+    }
+
+    func prepareRegistration() async throws {
+        guard !isActive else { return }
+        try await ensureServiceIsEnabled()
     }
 
     func start() throws {
@@ -169,7 +213,9 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
         guard let id = connectionID else {
             throw SystemSleepGuardError.helperLaunchFailed("The keep-awake helper isn’t connected.")
         }
-        try await ensureServiceIsEnabled()
+        try await ensureReachableService { timeout in
+            try await self.checkReadiness(over: self.makeConnection(), timeout: timeout)
+        }
         try Task.checkCancellation()
         guard connectionID == id else {
             throw SystemSleepGuardError.helperLaunchFailed("The keep-awake session was stopped while starting.")
@@ -178,12 +224,12 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
         configureHandlers(on: connection, id: id)
         self.connection = connection
         connection.resume()
-        try await send(.begin, over: connection)
+        try await begin(over: connection)
         try Task.checkCancellation()
         guard connectionID == id else {
             throw SystemSleepGuardError.helperLaunchFailed("The keep-awake helper disconnected while starting. Please try again.")
         }
-        guard await Self.asyncIsSleepDisabled() else { throw SystemSleepGuardError.stateVerificationFailed }
+        guard await Self.asyncIsSleepDisabled() == true else { throw SystemSleepGuardError.stateVerificationFailed }
         try Task.checkCancellation()
         guard connectionID == id else {
             throw SystemSleepGuardError.helperLaunchFailed("The keep-awake helper disconnected while starting. Please try again.")
@@ -192,8 +238,12 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(for: .seconds(2))
+                    try await Task.sleep(for: .seconds(SleepGuardTiming.heartbeat))
                     guard let self, self.connectionID == id else { return }
+                    if self.requiresApproval {
+                        self.connectionEnded(id: id)
+                        return
+                    }
                     try await self.send(.renew, over: connection)
                 } catch is CancellationError {
                     return
@@ -217,7 +267,40 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
     }
 
     func sendBeginForTesting(over connection: NSXPCConnection) async throws {
-        try await send(.begin, over: connection)
+        try await begin(over: connection)
+    }
+
+    func checkReadiness(over probe: NSXPCConnection, timeout: Duration) async throws {
+        probe.resume()
+        defer { probe.invalidate() }
+        let cancelProbe: @MainActor @Sendable () -> Void = { probe.invalidate() }
+        try await withTaskCancellationHandler { @MainActor in
+            try Task.checkCancellation()
+            try await send(.ping, over: probe, timeout: timeout)
+        } onCancel: {
+            Task { @MainActor in cancelProbe() }
+        }
+    }
+
+    private func begin(over connection: NSXPCConnection) async throws {
+        do {
+            try await send(.begin, over: connection)
+        } catch {
+            try Task.checkCancellation()
+            // Approval can change after register() succeeds, before launchd starts the helper.
+            let status = serviceFactory().status
+            Logger(subsystem: SleepGuardService.identifier, category: "Registration").error(
+                "Helper startup failed with service status=\(status.rawValue) error=\(error.localizedDescription, privacy: .public)"
+            )
+            if status == .requiresApproval {
+                throw SystemSleepGuardError.approvalRequired
+            }
+            throw error
+        }
+    }
+
+    func sendRenewForTesting(over connection: NSXPCConnection) async throws {
+        try await send(.renew, over: connection)
     }
 
     func ensureServiceIsEnabledForTesting() async throws {
@@ -242,12 +325,15 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
         repeat {
             let isDisabled = await Self.asyncIsSleepDisabled()
             guard !Task.isCancelled else { return false }
-            if !isDisabled { return true }
+            if isDisabled == false { return true }
             do { try await Task.sleep(for: .milliseconds(100)) }
             catch { return false }
         } while ContinuousClock.now < deadline
 
         guard !Task.isCancelled else { return false }
+        // The worker restores its lease on disconnect. Respect revoked consent
+        // if that cleanup is still in progress or the power query was inconclusive.
+        guard !requiresApproval else { return false }
         // Also migrates a persistent disablesleep flag left by older app builds.
         do {
             try await ensureServiceIsEnabled()
@@ -265,9 +351,9 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
         try? SystemSleepPower().isSleepDisabled()
     }
 
-    private static func asyncIsSleepDisabled() async -> Bool {
+    private static func asyncIsSleepDisabled() async -> Bool? {
         await Task.detached(priority: .utility) {
-            readSleepDisabledState() == true
+            readSleepDisabledState()
         }.value
     }
 
@@ -303,26 +389,116 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
         return "\(build)\n\(appRequirement)\n\(helperRequirement)"
     }
 
-    private func ensureServiceIsEnabled() async throws {
-        requiresApproval = false
+    // Registration describes permission, not whether launchd actually launched the signed helper.
+    // Probe without creating a power lease; never replay a possibly successful begin.
+    func ensureReachableService(
+        readinessTimeout: Duration = .seconds(60),
+        probe: (Duration) async throws -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        try await ensureServiceIsEnabled()
+        let deadline = ContinuousClock.now + readinessTimeout
+        var attempt = 0
+        var delay = Duration.milliseconds(250)
+        var repairedRegistration = false
+        while true {
+            try Task.checkCancellation()
+            guard !requiresApproval else { throw SystemSleepGuardError.approvalRequired }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { throw SystemSleepGuardError.helperUnreachable }
+            attempt += 1
+            do {
+                try await probe(attempt == 1 ? min(.seconds(15), remaining) : remaining)
+                try Task.checkCancellation()
+                return
+            } catch {
+                try Task.checkCancellation()
+                let status = serviceFactory().status
+                if status == .requiresApproval { throw SystemSleepGuardError.approvalRequired }
+                Logger(subsystem: SleepGuardService.identifier, category: "Registration").error(
+                    "Helper readiness check failed (attempt \(attempt), status \(status.rawValue)): \(error.localizedDescription, privacy: .public)"
+                )
+                guard ContinuousClock.now < deadline else { throw SystemSleepGuardError.helperUnreachable }
+                // Repair a confirmed registration problem at most once. A launchd restart
+                // can reject multiple fresh connections while registration stays healthy.
+                switch status {
+                case .enabled:
+                    if attempt == 1, await launchConfigurationFailed() {
+                        try Task.checkCancellation()
+                        try await ensureServiceIsEnabled(refresh: true)
+                        repairedRegistration = true
+                    }
+                case .notRegistered, .notFound:
+                    if !repairedRegistration {
+                        try await ensureServiceIsEnabled()
+                        repairedRegistration = true
+                    }
+                default:
+                    throw SystemSleepGuardError.helperUnreachable
+                }
+                try await Task.sleep(until: min(.now + delay, deadline), clock: .continuous)
+                delay = min(delay * 2, .seconds(2))
+            }
+        }
+    }
+
+    private func ensureServiceIsEnabled(refresh: Bool = false) async throws {
+        // Opening the cup and completing first-launch setup can overlap while
+        // Service Management is retiring an old registration.
+        while let running = registrationTask {
+            try await running.value
+            try Task.checkCancellation()
+            if !refresh { return }
+        }
+        try Task.checkCancellation()
+        let task = Task { @MainActor in
+            defer { registrationTask = nil }
+            try await updateRegistration(refresh: refresh)
+        }
+        registrationTask = task
+        try await task.value
+    }
+
+    private func updateRegistration(refresh: Bool) async throws {
+        try Task.checkCancellation()
         try bundleValidator()
         let service = serviceFactory()
         let signature = try registrationSignatureProvider()
-        if service.status == .enabled, defaults.string(forKey: Self.registeredSignatureKey) != signature {
+        let replacing = service.status == .enabled && (refresh || defaults.string(forKey: Self.registeredSignatureKey) != signature)
+        if replacing {
             // launchd caches helper metadata and ad-hoc rebuilds change cdhash even
             // when CFBundleVersion is unchanged; unregister so register loads the new helper.
             try await service.unregister()
             try Task.checkCancellation()
         }
-        if service.status == .notRegistered || service.status == .notFound {
-            do { try service.register() }
-            catch {
-                if service.status == .requiresApproval {
-                    defaults.set(signature, forKey: Self.registeredSignatureKey)
-                    requiresApproval = true
-                    throw SystemSleepGuardError.approvalRequired
+        let attemptedRegistration = service.status != .requiresApproval && (replacing || service.status == .notRegistered || service.status == .notFound)
+        if attemptedRegistration {
+            // unregister() can return before launchd finishes removing the old job.
+            // smd rejects its replacement with EPERM during this short transition.
+            let deadline = ContinuousClock.now + .seconds(12)
+            var delay = Duration.milliseconds(200)
+            while true {
+                try Task.checkCancellation()
+                do {
+                    try service.register()
+                    break
+                } catch {
+                    let cause = error as NSError
+                    if service.status == .requiresApproval ||
+                        (cause.domain == "SMAppServiceErrorDomain" && cause.code == kSMErrorLaunchDeniedByUser) {
+                        if service.status == .requiresApproval {
+                            defaults.set(signature, forKey: Self.registeredSignatureKey)
+                        }
+                        throw SystemSleepGuardError.approvalRequired
+                    }
+                    guard replacing, ["SMAppServiceErrorDomain", NSPOSIXErrorDomain].contains(cause.domain),
+                          cause.code == Int(EPERM), ContinuousClock.now + delay < deadline else {
+                        throw SystemSleepGuardError.helperLaunchFailed("The keep-awake helper couldn’t be registered. \(error.localizedDescription)")
+                    }
+                    Logger(subsystem: SleepGuardService.identifier, category: "Registration").info("Waiting for old helper registration to retire (\(cause.domain, privacy: .public), \(cause.code)).")
+                    try await Task.sleep(for: delay)
+                    delay = min(.seconds(1), delay * 2)
                 }
-                throw SystemSleepGuardError.helperLaunchFailed("The keep-awake helper couldn’t be registered. \(error.localizedDescription)")
             }
         }
         switch service.status {
@@ -330,8 +506,9 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
             defaults.set(signature, forKey: Self.registeredSignatureKey)
             return
         case .requiresApproval:
-            defaults.set(signature, forKey: Self.registeredSignatureKey)
-            requiresApproval = true
+            if attemptedRegistration {
+                defaults.set(signature, forKey: Self.registeredSignatureKey)
+            }
             throw SystemSleepGuardError.approvalRequired
         default:
             throw SystemSleepGuardError.helperLaunchFailed("The keep-awake helper is unavailable. Reinstall NotchNotes in Applications and try again.")
@@ -359,12 +536,33 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
         if wasActive { onUnexpectedStop?(failure) }
     }
 
-    private func send(_ operation: SleepGuardXPCOperation, over connection: NSXPCConnection) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            let pending = PendingReply(continuation)
-            SleepGuardXPCBridge.send(operation, over: connection) { result in
-                pending.finish(result)
+    private func send(_ operation: SleepGuardXPCOperation, over connection: NSXPCConnection, timeout: Duration? = nil) async throws {
+        let budget = timeout ?? .seconds(operation.timeout)
+        let pending = PendingReply(timeout: budget)
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    pending.install(continuation)
+                    if Task.isCancelled {
+                        pending.finish(.failure(CancellationError()))
+                        return
+                    }
+                    SleepGuardXPCBridge.send(operation, over: connection) { result in
+                        pending.finish(result)
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor in pending.finish(.failure(CancellationError())) }
             }
+        } catch {
+            if !(error is CancellationError) {
+                let elapsed = ProcessInfo.processInfo.systemUptime - started
+                Logger(subsystem: SleepGuardService.identifier, category: "Client").error(
+                    "Keep-awake request failed operation=\(operation.rawValue, privacy: .public) elapsed=\(elapsed) budget=\(String(describing: budget), privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+                )
+            }
+            throw error
         }
     }
 }
@@ -372,22 +570,30 @@ final class SystemSleepGuard: SystemSleepGuardControlling {
 @MainActor
 private final class PendingReply {
     private var continuation: CheckedContinuation<Void, Error>?
-    private var timeout: Task<Void, Never>?
+    private var timer: Task<Void, Never>?
+    private let timeout: Duration
+    private var completed = false
 
-    init(_ continuation: CheckedContinuation<Void, Error>) {
+    init(timeout: Duration) { self.timeout = timeout }
+
+    func install(_ continuation: CheckedContinuation<Void, Error>) {
+        // Cancellation may reach MainActor before the operation installs its continuation.
+        guard !completed else { continuation.resume(throwing: CancellationError()); return }
         self.continuation = continuation
-        timeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(4)) }
+        timer = Task { [weak self, timeout] in
+            do { try await Task.sleep(for: timeout) }
             catch { return }
-            self?.finish(.failure(SleepGuardFailure("The keep-awake helper didn’t respond. Please try again.")))
+            self?.finish(.failure(SleepGuardFailure("The keep-awake helper didn’t respond. Please try again.", code: .timedOut)))
         }
     }
 
     func finish(_ result: Result<Void, Error>) {
-        guard let continuation else { return }
-        self.continuation = nil
-        timeout?.cancel()
-        timeout = nil
-        continuation.resume(with: result)
+        guard !completed else { return }
+        completed = true
+        let previous = continuation
+        continuation = nil
+        timer?.cancel()
+        timer = nil
+        previous?.resume(with: result)
     }
 }

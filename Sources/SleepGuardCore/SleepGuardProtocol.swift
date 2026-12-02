@@ -6,7 +6,7 @@ public enum SleepGuardService {
     public static let identifier = "io.github.oiloil.NotchNotes.SleepGuard"
     public static let plistName = identifier + ".plist"
     public static let helperName = "NotchNotesSleepHelper"
-    public static let leaseDuration: TimeInterval = 8
+    public static let leaseDuration = SleepGuardTiming.leaseDuration
 
     // Derive the requirement from the bundled peer, including its signing anchor
     // (or exact cdhash for ad-hoc builds). Never trust an identifier alone or a PID.
@@ -53,7 +53,26 @@ public enum SleepGuardService {
     }
 }
 
+// Budgets cover serial power commands, not just one subprocess. The lease
+// covers consecutive slow renewals plus the heartbeat and delivery margin.
+public enum SleepGuardTiming {
+    public static let command: TimeInterval = 3
+    public static let heartbeat: TimeInterval = 2
+    public static let margin: TimeInterval = 2
+    public static let journalLock: TimeInterval = 4
+    public static let renewalReply = 3 * command + margin // query, repair, verify
+    public static let recoveryReply = journalLock + 5 * command + margin // owned + legacy recovery
+    public static let startupReply = journalLock + 5 * command + margin // recovery + enable
+    public static let workerExit = 2 * command + margin + 1
+    public static let workerKill: TimeInterval = 1
+    public static let renewalRequest = renewalReply + margin
+    public static let recoveryRequest = workerExit + workerKill + recoveryReply + workerExit + margin
+    public static let startupRequest = workerExit + workerKill + startupReply + renewalReply + margin
+    public static let leaseDuration = heartbeat + 2 * renewalReply + margin
+}
+
 @objc public protocol SleepGuardXPC {
+    func ping(withReply reply: @escaping @Sendable (Bool, String?) -> Void)
     func begin(withReply reply: @escaping @Sendable (Bool, String?) -> Void)
     func renew(withReply reply: @escaping @Sendable (Bool, String?) -> Void)
     func recoverOwnedSleep(withReply reply: @escaping @Sendable (Bool, String?) -> Void)
@@ -92,9 +111,27 @@ public struct SleepGuardFailure: Error, LocalizedError, Sendable, Codable {
 
 public enum SleepGuardPowerState {
     public static func isDisabled(in output: String) -> Bool {
-        output.split(whereSeparator: \.isNewline).contains { line in
+        reportedDisabledState(in: output) == true
+    }
+
+    static func reportedDisabledState(in output: String) -> Bool? {
+        var explicitState: Bool?
+        var inCurrentSettings = false
+        var hasSleepSetting = false
+        for line in output.split(whereSeparator: \.isNewline) {
             let fields = line.split(whereSeparator: \.isWhitespace)
-            return fields.count >= 2 && fields[0] == "SleepDisabled" && fields[1] == "1"
+            if fields.first == "SleepDisabled" {
+                guard fields.count == 2, fields[1] == "0" || fields[1] == "1" else { return nil }
+                let value = fields[1] == "1"
+                if let explicitState, explicitState != value { return nil }
+                explicitState = value
+            } else if fields == ["Currently", "in", "use:"] {
+                inCurrentSettings = true
+            } else if inCurrentSettings, fields.count >= 2, fields[0] == "sleep", UInt(fields[1]) != nil {
+                hasSleepSetting = true
+            }
         }
+        // A normal pmset report can omit the global override when it is unset.
+        return explicitState ?? (hasSleepSetting ? false : nil)
     }
 }

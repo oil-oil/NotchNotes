@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CoreGraphics
 import Foundation
+import SleepGuardCore
 
 enum TriggerMode: String, CaseIterable, Identifiable {
     case hover
@@ -134,6 +135,25 @@ enum DisplaySelection: Equatable, Sendable {
     case fixed(CGDirectDisplayID)
 }
 
+struct PermissionSetupStatus {
+    var helper: SleepHelperRegistration?
+    var login: LaunchAtLoginStatus = .notRegistered
+
+    func allEnabled(helper selectedHelper: Bool, login selectedLogin: Bool) -> Bool {
+        (selectedHelper || selectedLogin) && (!selectedHelper || helper?.isReady == true)
+            && (!selectedLogin || login == .enabled)
+    }
+
+    func needsApproval(helper selectedHelper: Bool, login selectedLogin: Bool) -> Bool {
+        (selectedHelper && helper?.needsApproval == true) || (selectedLogin && login == .requiresApproval)
+    }
+}
+
+struct PermissionSetupErrors {
+    var helper: String?
+    var login: String?
+}
+
 @MainActor
 final class AppSettingsStore: ObservableObject {
     @Published var triggerMode: TriggerMode {
@@ -187,8 +207,15 @@ final class AppSettingsStore: ObservableObject {
     @Published private(set) var isKeepingAwake = false
     @Published private(set) var isUsingExternalKeepAwake = false
     @Published private(set) var isChangingKeepAwake = false
-    @Published private(set) var keepAwakeErrorMessage: String?
-    @Published private(set) var keepAwakeNeedsApproval = false
+    private struct KeepAwakeAlert {
+        let title: String
+        let message: String
+        var needsApproval = false
+    }
+    @Published private var keepAwakeAlert: KeepAwakeAlert?
+    var keepAwakeAlertTitle: String { keepAwakeAlert?.title ?? strings.couldNotKeepMacAwakeTitle }
+    var keepAwakeErrorMessage: String? { keepAwakeAlert?.message }
+    var keepAwakeNeedsApproval: Bool { keepAwakeAlert?.needsApproval ?? false }
     @Published private(set) var isLaunchAtLoginEnabled = false
     @Published private(set) var launchAtLoginErrorMessage: String?
     @Published private(set) var launchAtLoginNeedsApproval = false
@@ -199,11 +226,20 @@ final class AppSettingsStore: ObservableObject {
     private static let customDrawerWidthKey = "notchNotes.customDrawerWidth"
     private static let customDrawerHeightKey = "notchNotes.customDrawerHeight"
     private static let languageKey = "notchNotes.language"
+    private static let interruptedByRevocationKey = "notchNotes.interruptedByBackgroundPermission"
+    var hasRevocationNotice: Bool { defaults.bool(forKey: Self.interruptedByRevocationKey) }
+    // The system can deliver the quit requested for this process after access
+    // has already been restored. A fresh process may start a new session.
+    @Published private(set) var cupRequiresRelaunch = false
+    private var isQuitting = false
+    var onRevocationNotice: (() -> Void)?
+
     private static let ownsSleepDisabledKey = "notchNotes.ownsSleepDisabled"
     private static let completedSleepGuardMigrationKey = "notchNotes.completedPrivilegedSleepGuardMigrationV1"
     private let defaults: UserDefaults
     private let systemSleepGuard: any SystemSleepGuardControlling
     private let injectedSleepDisabledState: (() -> Bool?)?
+    private let lidDisplay: LidDisplayController?
     private let launchAtLoginController: any LaunchAtLoginControlling
     private var keepAwakeTask: Task<Void, Never>?
     private var externalKeepAwakeTask: Task<Void, Never>?
@@ -259,6 +295,7 @@ final class AppSettingsStore: ObservableObject {
 
     init(
         defaults: UserDefaults = .standard,
+        lidDisplay: LidDisplayController? = nil,
         systemSleepGuard: (any SystemSleepGuardControlling)? = nil,
         sleepDisabledState: (() -> Bool?)? = nil,
         launchAtLoginController: (any LaunchAtLoginControlling)? = nil,
@@ -266,6 +303,7 @@ final class AppSettingsStore: ObservableObject {
             ? Locale.preferredLanguages
             : ["en"]
     ) {
+        self.lidDisplay = lidDisplay
         self.defaults = defaults
         self.systemSleepGuard = systemSleepGuard ?? SystemSleepGuard()
         self.injectedSleepDisabledState = sleepDisabledState
@@ -306,9 +344,18 @@ final class AppSettingsStore: ObservableObject {
             defaults.set(false, forKey: Self.ownsSleepDisabledKey)
         }
         self.systemSleepGuard.onUnexpectedStop = { [weak self] failure in
-            guard let self else { return }
+            guard let self, !self.isQuitting else { return }
+            let revoked = self.systemSleepGuard.requiresApproval
+            if revoked { self.cupRequiresRelaunch = true }
             self.stopKeepingAwake()
-            self.keepAwakeErrorMessage = failure?.message ?? self.strings.keepAwakeDisconnectedMessage
+            if revoked {
+                self.reportPermissionRevocation()
+            } else {
+                self.keepAwakeAlert = KeepAwakeAlert(
+                    title: self.strings.keepAwakeEndedTitle,
+                    message: failure?.message ?? self.strings.keepAwakeDisconnectedMessage
+                )
+            }
         }
         refreshLaunchAtLoginState()
         applicationDidBecomeActiveCancellable = NotificationCenter.default
@@ -326,17 +373,47 @@ final class AppSettingsStore: ObservableObject {
             }
     }
 
-    func recoverSleepAfterLaunchIfNeeded() {
-        guard needsSleepRecoveryAfterLaunch, keepAwakeTask == nil else { return }
+    func recoverSleepAfterLaunchIfNeeded(enableKeepAwake: Bool = false) {
+        guard !isQuitting else { return }
+        if hasRevocationNotice || needsSleepRecoveryAfterLaunch && systemSleepGuard.requiresApproval {
+            if !enableKeepAwake || systemSleepGuard.requiresApproval {
+                reportPermissionRevocation()
+            }
+        }
+        guard keepAwakeTask == nil else { return }
+        guard needsSleepRecoveryAfterLaunch else {
+            if enableKeepAwake { enableKeepAwakeAfterLaunch() }
+            return
+        }
 
         needsSleepRecoveryAfterLaunch = false
         isChangingKeepAwake = true
         keepAwakeTask = Task { [weak self] in
-            await self?.recoverSleepAfterUnexpectedExit()
+            guard let self else { return }
+            let didReset = await systemSleepGuard.resetSleepIfNeeded(includingLegacyState: needsLegacySleepRecovery)
+            await finishSleepRecovery(didReset: didReset)
+            if enableKeepAwake, didReset, !Task.isCancelled { enableKeepAwakeAfterLaunch() }
         }
     }
 
+    private func enableKeepAwakeAfterLaunch() {
+        guard !isQuitting, !isChangingKeepAwake, !isKeepingAwake else { return }
+        if hasRevocationNotice {
+            guard !systemSleepGuard.requiresApproval else {
+                if !keepAwakeNeedsApproval { reportPermissionRevocation() }
+                return
+            }
+            dismissKeepAwakeError()
+        }
+        requestKeepAwake()
+    }
+
     func toggleKeepAwake() {
+        guard !isQuitting else { return }
+        if cupRequiresRelaunch {
+            reportPermissionRevocation()
+            return
+        }
         guard !isChangingKeepAwake else { return }
 
         if isKeepingAwake {
@@ -347,6 +424,7 @@ final class AppSettingsStore: ObservableObject {
     }
 
     func stopKeepingAwake() {
+        guard !isQuitting else { return }
         endKeepAwakeActivity()
         if isUsingExternalKeepAwake {
             endExternalKeepAwake()
@@ -376,14 +454,56 @@ final class AppSettingsStore: ObservableObject {
         }
     }
 
-    func dismissKeepAwakeError() {
-        keepAwakeErrorMessage = nil
-        keepAwakeNeedsApproval = false
+    private func reportPermissionRevocation() {
+        defaults.set(true, forKey: Self.interruptedByRevocationKey)
+        let revoked = systemSleepGuard.requiresApproval
+        let message = cupRequiresRelaunch
+            ? strings.revokedCupRequiresRelaunch(needsApproval: revoked)
+            : (revoked ? strings.backgroundPermissionRevoked : strings.interruptedCupPermissionRestored)
+        keepAwakeAlert = KeepAwakeAlert(title: revoked ? strings.backgroundPermissionOffTitle : strings.backgroundPermissionRestoredTitle,
+                                        message: message, needsApproval: revoked)
+        onRevocationNotice?()
+    }
+
+    var canContinueAfterReapproval: Bool {
+        cupRequiresRelaunch && !isQuitting && setupHelper?.isReady == true
+    }
+
+    func confirmContinueAfterReapproval() -> Bool {
+        guard canContinueAfterReapproval else { return false }
+        cupRequiresRelaunch = false
+        dismissKeepAwakeError()
+        return true
+    }
+
+    func prepareForTermination() {
+        guard !isQuitting else { return }
+        isQuitting = true
+        if !isUsingExternalKeepAwake && defaults.bool(forKey: Self.ownsSleepDisabledKey) && systemSleepGuard.requiresApproval {
+            defaults.set(true, forKey: Self.interruptedByRevocationKey)
+        }
+        keepAwakeTask?.cancel()
+        keepAwakeTask = nil
+        externalKeepAwakeTask?.cancel()
+        externalKeepAwakeTask = nil
+        endKeepAwakeActivity()
+        // The helper releases its lease when the connection closes. Keep the
+        // ownership marker for next-launch verification, never clear it early.
+        systemSleepGuard.requestStop()
+        isKeepingAwake = false
+        isUsingExternalKeepAwake = false
+        isChangingKeepAwake = false
+    }
+
+    func dismissKeepAwakeError(acknowledging: Bool = true) {
+        if acknowledging { defaults.removeObject(forKey: Self.interruptedByRevocationKey) }
+        keepAwakeAlert = nil
     }
 
     func openKeepAwakeApprovalSettings() {
+        let stillNeedsApproval = systemSleepGuard.requiresApproval
         dismissKeepAwakeError()
-        SystemSleepGuard.openApprovalSettings()
+        if stillNeedsApproval { SystemSleepGuard.openApprovalSettings() }
     }
 
     func setLaunchAtLoginEnabled(_ enabled: Bool) {
@@ -422,6 +542,54 @@ final class AppSettingsStore: ObservableObject {
         }
     }
 
+    private static let lastSetupIdentityKey = "notchNotes.lastSetupIdentity"
+    private static let setupHelperSelectedKey = "notchNotes.setupHelperSelected"
+
+    var setupHelper: SleepHelperRegistration? { systemSleepGuard.setupRegistration }
+    var permissionSetupStatus: PermissionSetupStatus {
+        PermissionSetupStatus(helper: setupHelper, login: launchAtLoginController.status)
+    }
+
+    var shouldOfferPermissionSetup: Bool {
+        guard !hasRevocationNotice, let helper = setupHelper else { return false }
+        guard let previous = defaults.string(forKey: Self.lastSetupIdentityKey) else { return true }
+        return previous != helper.identity && !helper.isReady && defaults.bool(forKey: Self.setupHelperSelectedKey)
+    }
+
+    func recordPermissionSetupPresented() {
+        guard let helper = setupHelper else { return }
+        defaults.set(helper.identity, forKey: Self.lastSetupIdentityKey)
+    }
+
+    func applyPermissionSetup(helper: Bool, login: Bool) async -> PermissionSetupErrors {
+        if helper || setupHelper?.isReady == false {
+            defaults.set(helper, forKey: Self.setupHelperSelectedKey)
+        }
+        var errors = PermissionSetupErrors()
+        if helper {
+            let before = setupHelper
+            if before == nil {
+                errors.helper = strings.setupInApplications
+            } else if before?.isReady == false && before?.needsApproval == false {
+                do {
+                    try await systemSleepGuard.prepareRegistration()
+                } catch SystemSleepGuardError.approvalRequired {
+                    // Only macOS's current status can send the user to Settings.
+                } catch {
+                    errors.helper = (error as? SystemSleepGuardError)?.userMessage(for: language) ?? error.localizedDescription
+                }
+            }
+        }
+        if login {
+            let before = launchAtLoginController.status
+            if before != .enabled && before != .requiresApproval {
+                setLaunchAtLoginEnabled(true)
+                if !launchAtLoginNeedsApproval { errors.login = launchAtLoginErrorMessage }
+            }
+        }
+        return errors
+    }
+
     func toggleLaunchAtLogin() {
         setLaunchAtLoginEnabled(!isLaunchAtLoginEnabled)
     }
@@ -447,13 +615,25 @@ final class AppSettingsStore: ObservableObject {
         launchAtLoginController.openApprovalSettings()
     }
 
-    private func requestKeepAwake(checkExternalState: Bool = true) {
-        guard !systemSleepGuard.isRunning else { return }
+    private func reportKeepAwakeStartFailure(_ error: Error) {
+        let cause = error as? SystemSleepGuardError
+        var current = cause
+        var needsApproval = false
+        if cause == .approvalRequired || cause == .helperUnreachable {
+            needsApproval = systemSleepGuard.requiresApproval
+            current = needsApproval ? .approvalRequired : .helperUnreachable
+        }
+        keepAwakeAlert = KeepAwakeAlert(title: strings.couldNotKeepMacAwakeTitle,
+                                        message: current?.userMessage(for: language) ?? error.localizedDescription,
+                                        needsApproval: needsApproval)
+    }
+
+    private func requestKeepAwake(checkExternalState: Bool = true, retryExternalRelease: Bool = true) {
+        guard !isQuitting, !cupRequiresRelaunch, !systemSleepGuard.isRunning else { return }
         beginKeepAwakeActivity()
 
         isChangingKeepAwake = true
-        keepAwakeErrorMessage = nil
-        keepAwakeNeedsApproval = false
+        keepAwakeAlert = nil
 
         if checkExternalState, !defaults.bool(forKey: Self.ownsSleepDisabledKey), currentSleepDisabledState() == true {
             beginExternalKeepAwake()
@@ -466,12 +646,7 @@ final class AppSettingsStore: ObservableObject {
             endKeepAwakeActivity()
             setOwnsSleepDisabled(false)
             isChangingKeepAwake = false
-            if let guardError = error as? SystemSleepGuardError {
-                keepAwakeNeedsApproval = guardError == .approvalRequired
-                keepAwakeErrorMessage = guardError.userMessage(for: language)
-            } else {
-                keepAwakeErrorMessage = error.localizedDescription
-            }
+            reportKeepAwakeStartFailure(error)
             return
         }
 
@@ -483,29 +658,33 @@ final class AppSettingsStore: ObservableObject {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                let didReset = await self.systemSleepGuard.resetSleepIfNeeded()
+                let refusedExternalLease = (error as? SleepGuardFailure)?.code == .alreadyDisabled
+                let safeToRecheck: Bool
+                if refusedExternalLease {
+                    // begin refused before claiming the journal or changing power.
+                    self.systemSleepGuard.requestStop()
+                    safeToRecheck = true
+                } else {
+                    safeToRecheck = await self.systemSleepGuard.resetSleepIfNeeded()
+                }
                 guard !Task.isCancelled else { return }
-                let externalSleepRemainsDisabled = didReset
-                    ? await self.asyncSleepDisabledState() == true
-                    : false
+                let disabled = safeToRecheck ? await self.asyncSleepDisabledState() : nil
                 guard !Task.isCancelled else { return }
                 self.setOwnsSleepDisabled(false)
                 self.keepAwakeTask = nil
-                // Another app may have enabled sleep prevention while our
-                // helper was starting. Only join after owned cleanup succeeds.
-                if didReset, externalSleepRemainsDisabled {
+                if disabled == true {
                     self.beginExternalKeepAwake()
+                    return
+                }
+                if refusedExternalLease, disabled == false, retryExternalRelease {
+                    // The external owner released between the helper's check and our reply.
+                    self.requestKeepAwake(checkExternalState: false, retryExternalRelease: false)
                     return
                 }
                 self.endKeepAwakeActivity()
                 self.isKeepingAwake = false
                 self.isChangingKeepAwake = false
-                if let sleepGuardError = error as? SystemSleepGuardError {
-                    self.keepAwakeNeedsApproval = sleepGuardError == .approvalRequired
-                    self.keepAwakeErrorMessage = sleepGuardError.userMessage(for: self.language)
-                } else {
-                    self.keepAwakeErrorMessage = error.localizedDescription
-                }
+                self.reportKeepAwakeStartFailure(error)
                 return
             }
 
@@ -514,6 +693,7 @@ final class AppSettingsStore: ObservableObject {
             self.setOwnsSleepDisabled(true)
 
             self.isKeepingAwake = true
+            self.lidDisplay?.setEnabled(true)
             self.isChangingKeepAwake = false
             self.keepAwakeTask = nil
         }
@@ -523,10 +703,10 @@ final class AppSettingsStore: ObservableObject {
         beginKeepAwakeActivity()
         setOwnsSleepDisabled(false)
         isUsingExternalKeepAwake = true
+        lidDisplay?.setEnabled(true)
         isKeepingAwake = true
         isChangingKeepAwake = false
-        keepAwakeErrorMessage = nil
-        keepAwakeNeedsApproval = false
+        keepAwakeAlert = nil
         externalKeepAwakeTask?.cancel()
         externalKeepAwakeTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -570,11 +750,6 @@ final class AppSettingsStore: ObservableObject {
         // restore sleep here: a remote-access app may still depend on it.
     }
 
-    private func recoverSleepAfterUnexpectedExit() async {
-        let didReset = await systemSleepGuard.resetSleepIfNeeded(includingLegacyState: needsLegacySleepRecovery)
-        await finishSleepRecovery(didReset: didReset)
-    }
-
     private func finishSleepRecovery(didReset: Bool) async {
         guard !Task.isCancelled else { return }
 
@@ -591,9 +766,9 @@ final class AppSettingsStore: ObservableObject {
             guard !Task.isCancelled else { return }
         }
         setOwnsSleepDisabled(remainsDisabled)
-        isKeepingAwake = remainsDisabled
+        isKeepingAwake = remainsDisabled && !cupRequiresRelaunch && !hasRevocationNotice
         isChangingKeepAwake = false
-        if !didReset {
+        if !didReset && !(hasRevocationNotice && !remainsDisabled) {
             reportSleepRecoveryFailure()
         }
         keepAwakeTask = nil
@@ -611,14 +786,15 @@ final class AppSettingsStore: ObservableObject {
     }
 
     private func endKeepAwakeActivity() {
+        lidDisplay?.setEnabled(false)
         keepAwakeActivity = nil
     }
 
     private func reportSleepRecoveryFailure() {
-        keepAwakeNeedsApproval = systemSleepGuard.requiresApproval
-        keepAwakeErrorMessage = keepAwakeNeedsApproval
-            ? strings.sleepRecoveryNeedsApprovalMessage
-            : strings.sleepRecoveryRetryingMessage
+        let needsApproval = systemSleepGuard.requiresApproval
+        keepAwakeAlert = KeepAwakeAlert(title: strings.sleepRecoveryFailedTitle,
+                                        message: needsApproval ? strings.sleepRecoveryNeedsApprovalMessage : strings.sleepRecoveryRetryingMessage,
+                                        needsApproval: needsApproval)
     }
 }
 
