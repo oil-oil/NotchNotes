@@ -21,7 +21,6 @@ final class LidDisplayController {
     private var enabled = false
     private var sleepInFlight = false
     private var didRequestDisplaySleep = false
-    private var justCompletedDisplaySleep = false
     private var attempts = 0
     nonisolated private static let logger = Logger(subsystem: "NotchNotes", category: "LidDisplay")
 
@@ -61,17 +60,14 @@ final class LidDisplayController {
     private func check() {
         guard !sleepInFlight else { return }
         let state = snapshot()
-        if justCompletedDisplaySleep {
-            justCompletedDisplaySleep = false
-            if state.hasOtherDisplays {
-                // pmset displaysleepnow is global and may have turned off an external or
-                // virtual display connected while the command was in flight.
-                didRequestDisplaySleep = false
-                attempts = 0
-                wake()
-                if !enabled { observation = nil }
-                return
-            }
+        if didRequestDisplaySleep && state.hasOtherDisplays {
+            // pmset displaysleepnow is global and may have turned off an external or
+            // virtual display connected while sleeping or during reconfiguration.
+            didRequestDisplaySleep = false
+            attempts = 0
+            wake()
+            if !enabled { observation = nil }
+            return
         }
         guard let closed = state.closed else { return }
         if !closed {
@@ -104,7 +100,6 @@ final class LidDisplayController {
             guard let self else { return }
             self.sleepInFlight = false
             self.didRequestDisplaySleep = self.didRequestDisplaySleep || succeeded
-            if succeeded { self.justCompletedDisplaySleep = true }
             // Re-read physical state even if the lid opened or an external display
             // connected while pmset was running.
             self.scheduleCheck()

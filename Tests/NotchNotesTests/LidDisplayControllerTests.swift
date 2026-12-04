@@ -11,6 +11,7 @@ final class LidDisplayControllerTests: XCTestCase {
         var wakes = 0
         var changed: (@MainActor () -> Void)?
         var completion: (@MainActor (Bool) -> Void)?
+        weak var observer: NSObject?
         lazy var controller = LidDisplayController(snapshot: { [unowned self] in
             .init(closed: self.closed, internalAsleep: self.asleep, hasOtherDisplays: self.external)
         }, sleep: { [unowned self] done in
@@ -21,7 +22,9 @@ final class LidDisplayControllerTests: XCTestCase {
             self.asleep = false
         }, observe: { [unowned self] changed in
             self.changed = changed
-            return NSObject()
+            let token = NSObject()
+            self.observer = token
+            return token
         }, settle: .milliseconds(1))
 
         func update() async {
@@ -203,6 +206,69 @@ final class LidDisplayControllerTests: XCTestCase {
         await rig.update()
         XCTAssertEqual(rig.wakes, 1)
         XCTAssertEqual(rig.sleeps, 1)
+    }
+
+    func testDelayedExternalDisplayNotificationWhileClosedAndEnabledWakesOnce() async {
+        let rig = Rig()
+        rig.closed = true
+        rig.asleep = false
+        rig.external = false
+        rig.controller.setEnabled(true)
+        await rig.update()
+        XCTAssertEqual(rig.sleeps, 1)
+        XCTAssertEqual(rig.wakes, 0)
+
+        // pmset finishes before the external/virtual display appears in the online list.
+        rig.asleep = true
+        rig.external = false
+        rig.finish(true)
+        await rig.update()
+        XCTAssertEqual(rig.sleeps, 1)
+        XCTAssertEqual(rig.wakes, 0)
+
+        // Delayed topology notification reports the external display while lid stays closed.
+        rig.external = true
+        await rig.update()
+        XCTAssertEqual(rig.sleeps, 1)
+        XCTAssertEqual(rig.wakes, 1)
+
+        // Subsequent notifications must not trigger duplicate wakes or new sleeps.
+        await rig.update()
+        rig.asleep = true
+        await rig.update()
+        rig.closed = false
+        await rig.update()
+        XCTAssertEqual(rig.sleeps, 1)
+        XCTAssertEqual(rig.wakes, 1)
+    }
+
+    func testDelayedExternalDisplayNotificationWhileClosedAndDisabledWakesOnceAndReleasesObserver() async {
+        let rig = Rig()
+        rig.closed = true
+        rig.asleep = false
+        rig.external = false
+        rig.controller.setEnabled(true)
+        await rig.update()
+        XCTAssertEqual(rig.sleeps, 1)
+        XCTAssertEqual(rig.wakes, 0)
+        XCTAssertNotNil(rig.observer)
+
+        // pmset finishes before external display appears, then keep-awake is disabled.
+        rig.asleep = true
+        rig.external = false
+        rig.finish(true)
+        rig.controller.setEnabled(false)
+        await rig.update()
+        XCTAssertEqual(rig.sleeps, 1)
+        XCTAssertEqual(rig.wakes, 0)
+        XCTAssertNotNil(rig.observer)
+
+        // Delayed topology notification reports the external display while lid stays closed.
+        rig.external = true
+        await rig.update()
+        XCTAssertEqual(rig.sleeps, 1)
+        XCTAssertEqual(rig.wakes, 1)
+        XCTAssertNil(rig.observer)
     }
 
     func testAlreadyConnectedExternalDisplayNeverSleepsOrWakes() async {
