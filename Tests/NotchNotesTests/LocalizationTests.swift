@@ -14,6 +14,7 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["ko-KR", "en-US"]), .korean)
         XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["ko"]), .korean)
         XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["en-US", "ko-KR"]), .english)
+        XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["kok-IN"]), .english)
         XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["ja-JP"]), .english)
         XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: []), .english)
     }

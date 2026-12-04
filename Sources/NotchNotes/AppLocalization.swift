@@ -31,7 +31,7 @@ public enum AppLanguage: String, CaseIterable, Codable, Sendable, Identifiable {
         if first.hasPrefix("zh") {
             return .chinese
         }
-        if first.hasPrefix("ko") {
+        if first == "ko" || first.hasPrefix("ko-") {
             return .korean
         }
         return .english
