@@ -113,6 +113,112 @@ final class LidDisplayControllerTests: XCTestCase {
         rig.asleep = true
         rig.finish(true)
         await rig.update()
+        XCTAssertEqual(rig.wakes, 1)
+        await rig.update()
+        XCTAssertEqual(rig.wakes, 1)
+    }
+
+    func testExternalDisplayConnectedDuringInFlightSleepWhileClosedWakesOnce() async {
+        let rig = Rig()
+        weak var installedObserver: NSObject?
+        var wakes = 0
+        var sleeps = 0
+        var finishSleep: (@MainActor (Bool) -> Void)?
+        var triggerChange: (@MainActor () -> Void)?
+        rig.closed = true
+        rig.asleep = false
+        rig.external = false
+        let controller = LidDisplayController(snapshot: {
+            .init(closed: rig.closed, internalAsleep: rig.asleep, hasOtherDisplays: rig.external)
+        }, sleep: { done in
+            sleeps += 1
+            finishSleep = done
+        }, wake: {
+            wakes += 1
+            rig.asleep = false
+        }, observe: { changed in
+            triggerChange = changed
+            let token = NSObject()
+            installedObserver = token
+            return token
+        }, settle: .milliseconds(1))
+
+        controller.setEnabled(true)
+        try? await Task.sleep(for: .milliseconds(15))
+        XCTAssertEqual(sleeps, 1)
+        XCTAssertEqual(wakes, 0)
+
+        // External display attaches while pmset displaysleepnow is still in flight; lid stays closed.
+        rig.external = true
+        rig.asleep = true
+        finishSleep?(true)
+        finishSleep = nil
+        try? await Task.sleep(for: .milliseconds(15))
+        XCTAssertEqual(wakes, 1)
+        XCTAssertEqual(sleeps, 1)
+        XCTAssertNotNil(installedObserver)
+
+        // Subsequent display/lid changes must not repeat wake() or issue sleep() while external is connected.
+        triggerChange?()
+        try? await Task.sleep(for: .milliseconds(15))
+        rig.asleep = true
+        triggerChange?()
+        try? await Task.sleep(for: .milliseconds(15))
+        rig.closed = false
+        triggerChange?()
+        try? await Task.sleep(for: .milliseconds(15))
+        XCTAssertEqual(wakes, 1)
+        XCTAssertEqual(sleeps, 1)
+
+        // Turning off keep-awake while in-flight sleep completes with an external display cleans up observation after wake.
+        rig.external = false
+        rig.closed = true
+        rig.asleep = false
+        triggerChange?()
+        try? await Task.sleep(for: .milliseconds(15))
+        XCTAssertEqual(sleeps, 2)
+        rig.external = true
+        controller.setEnabled(false)
+        finishSleep?(true)
+        finishSleep = nil
+        try? await Task.sleep(for: .milliseconds(15))
+        XCTAssertEqual(wakes, 2)
+        XCTAssertNil(installedObserver)
+    }
+
+    func testExternalDisplayConnectedDuringInFlightSleepAndReopenedWakesOnce() async {
+        let rig = Rig()
+        rig.closed = true
+        rig.controller.setEnabled(true)
+        await rig.update()
+        XCTAssertEqual(rig.sleeps, 1)
+
+        rig.external = true
+        rig.closed = false
+        rig.asleep = true
+        rig.finish(true)
+        await rig.update()
+        XCTAssertEqual(rig.wakes, 1)
+
+        await rig.update()
+        XCTAssertEqual(rig.wakes, 1)
+        XCTAssertEqual(rig.sleeps, 1)
+    }
+
+    func testAlreadyConnectedExternalDisplayNeverSleepsOrWakes() async {
+        let rig = Rig()
+        rig.external = true
+        rig.controller.setEnabled(true)
+        rig.closed = true
+        rig.asleep = false
+        await rig.update()
+        rig.asleep = true
+        await rig.update()
+        rig.closed = false
+        await rig.update()
+        rig.controller.setEnabled(false)
+        await rig.update()
+        XCTAssertEqual(rig.sleeps, 0)
         XCTAssertEqual(rig.wakes, 0)
     }
 

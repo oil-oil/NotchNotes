@@ -542,6 +542,114 @@ final class AppSettingsStoreTests: XCTestCase {
         XCTAssertTrue(defaults.bool(forKey: "notchNotes.completedPrivilegedSleepGuardMigrationV1"))
     }
 
+    func testLegacyRecoveryAfterRevocationCleansUpBeforeStartingHelperInSameProcess() async {
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: "notchNotes.ownsSleepDisabled")
+        var sleepDisabled = true
+        let sleepGuard = FakeSystemSleepGuard()
+        sleepGuard.requiresApproval = true
+        sleepGuard.resetResult = false
+        sleepGuard.shouldSuspendReadiness = true
+        sleepGuard.onReset = { includingLegacyState, didReset in
+            if includingLegacyState && didReset {
+                sleepDisabled = false
+            }
+        }
+        let store = AppSettingsStore(
+            defaults: defaults,
+            systemSleepGuard: sleepGuard,
+            sleepDisabledState: { sleepDisabled }
+        )
+
+        store.recoverSleepAfterLaunchIfNeeded()
+        await waitUntil { !store.isChangingKeepAwake }
+        XCTAssertTrue(store.hasRevocationNotice)
+        XCTAssertFalse(store.isKeepingAwake)
+        XCTAssertFalse(store.isUsingExternalKeepAwake)
+        XCTAssertEqual(sleepGuard.resetCallCount, 1)
+        XCTAssertTrue(sleepGuard.recoveredLegacyState)
+        XCTAssertTrue(defaults.bool(forKey: "notchNotes.ownsSleepDisabled"))
+        XCTAssertFalse(defaults.bool(forKey: "notchNotes.completedPrivilegedSleepGuardMigrationV1"))
+
+        sleepGuard.requiresApproval = false
+        sleepGuard.resetResult = true
+        store.toggleKeepAwake()
+        store.toggleKeepAwake() // Concurrent click while recovery is in flight must be ignored.
+        await waitUntil { sleepGuard.isWaitingForReadiness }
+
+        XCTAssertEqual(sleepGuard.resetCallCount, 2)
+        XCTAssertTrue(sleepGuard.recoveredLegacyState)
+        XCTAssertTrue(defaults.bool(forKey: "notchNotes.completedPrivilegedSleepGuardMigrationV1"))
+        XCTAssertEqual(sleepGuard.startCallCount, 1)
+        XCTAssertFalse(store.isUsingExternalKeepAwake)
+
+        sleepGuard.resolveReadiness(.success(()))
+        await waitUntil { !store.isChangingKeepAwake }
+        XCTAssertTrue(store.isKeepingAwake)
+        XCTAssertFalse(store.isUsingExternalKeepAwake)
+        XCTAssertTrue(defaults.bool(forKey: "notchNotes.ownsSleepDisabled"))
+        XCTAssertNil(store.keepAwakeErrorMessage)
+
+        store.toggleKeepAwake()
+        await waitUntil { !store.isChangingKeepAwake }
+        XCTAssertFalse(store.isKeepingAwake)
+        XCTAssertFalse(defaults.bool(forKey: "notchNotes.ownsSleepDisabled"))
+    }
+
+    func testLegacyRecoveryFailureOnCoffeeRetryPreservesOwnershipAndNeverEntersExternalMode() async {
+        let defaults = makeDefaults()
+        defaults.set(true, forKey: "notchNotes.ownsSleepDisabled")
+        var sleepDisabled = true
+        let sleepGuard = FakeSystemSleepGuard()
+        sleepGuard.requiresApproval = true
+        sleepGuard.resetResult = false
+        sleepGuard.shouldSuspendReadiness = true
+        sleepGuard.onReset = { includingLegacyState, didReset in
+            if includingLegacyState && didReset {
+                sleepDisabled = false
+            }
+        }
+        let store = AppSettingsStore(
+            defaults: defaults,
+            systemSleepGuard: sleepGuard,
+            sleepDisabledState: { sleepDisabled }
+        )
+
+        store.recoverSleepAfterLaunchIfNeeded()
+        await waitUntil { !store.isChangingKeepAwake }
+        XCTAssertTrue(store.hasRevocationNotice)
+        XCTAssertFalse(store.isKeepingAwake)
+
+        // Retry after permission change while helper recovery still fails.
+        sleepGuard.requiresApproval = false
+        sleepGuard.resetResult = false
+        store.toggleKeepAwake()
+        await waitUntil { !store.isChangingKeepAwake }
+
+        XCTAssertEqual(sleepGuard.resetCallCount, 2)
+        XCTAssertTrue(sleepGuard.recoveredLegacyState)
+        XCTAssertEqual(sleepGuard.startCallCount, 0)
+        XCTAssertFalse(store.isKeepingAwake)
+        XCTAssertFalse(store.isUsingExternalKeepAwake)
+        XCTAssertTrue(defaults.bool(forKey: "notchNotes.ownsSleepDisabled"))
+        XCTAssertFalse(defaults.bool(forKey: "notchNotes.completedPrivilegedSleepGuardMigrationV1"))
+        XCTAssertNotNil(store.keepAwakeErrorMessage)
+
+        // Legacy recovery remains pending and succeeds on a later retry.
+        sleepGuard.resetResult = true
+        store.toggleKeepAwake()
+        await waitUntil { sleepGuard.isWaitingForReadiness }
+        XCTAssertEqual(sleepGuard.resetCallCount, 3)
+        XCTAssertTrue(sleepGuard.recoveredLegacyState)
+        XCTAssertTrue(defaults.bool(forKey: "notchNotes.completedPrivilegedSleepGuardMigrationV1"))
+        XCTAssertEqual(sleepGuard.startCallCount, 1)
+        sleepGuard.resolveReadiness(.success(()))
+        await waitUntil { !store.isChangingKeepAwake }
+        XCTAssertTrue(store.isKeepingAwake)
+        XCTAssertFalse(store.isUsingExternalKeepAwake)
+        store.prepareForTermination()
+    }
+
     func testRepeatedCoffeeClicksStartOnceAndStopRestoresIdle() async {
         let defaults = makeDefaults()
         let sleepGuard = FakeSystemSleepGuard()
@@ -1228,11 +1336,13 @@ private final class FakeSystemSleepGuard: SystemSleepGuardControlling {
     }
 
     private(set) var recoveredLegacyState = false
+    var onReset: ((Bool, Bool) -> Void)?
 
     func resetSleepIfNeeded(includingLegacyState: Bool) async -> Bool {
         recoveredLegacyState = includingLegacyState
         resetCallCount += 1
         isRunning = false
+        onReset?(includingLegacyState, resetResult)
         return resetResult
     }
 }

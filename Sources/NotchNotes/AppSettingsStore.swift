@@ -630,6 +630,13 @@ final class AppSettingsStore: ObservableObject {
 
     private func requestKeepAwake(checkExternalState: Bool = true, retryExternalRelease: Bool = true) {
         guard !isQuitting, !cupRequiresRelaunch, !systemSleepGuard.isRunning else { return }
+        if needsLegacySleepRecovery || needsSleepRecoveryAfterLaunch || defaults.bool(forKey: Self.ownsSleepDisabledKey) {
+            recoverPendingSleepBeforeStarting(
+                checkExternalState: checkExternalState,
+                retryExternalRelease: retryExternalRelease
+            )
+            return
+        }
         beginKeepAwakeActivity()
 
         isChangingKeepAwake = true
@@ -699,6 +706,28 @@ final class AppSettingsStore: ObservableObject {
         }
     }
 
+    private func recoverPendingSleepBeforeStarting(
+        checkExternalState: Bool,
+        retryExternalRelease: Bool
+    ) {
+        guard keepAwakeTask == nil else { return }
+        needsSleepRecoveryAfterLaunch = false
+        isChangingKeepAwake = true
+        keepAwakeAlert = nil
+        keepAwakeTask = Task { [weak self] in
+            guard let self else { return }
+            let didReset = await self.systemSleepGuard.resetSleepIfNeeded(
+                includingLegacyState: self.needsLegacySleepRecovery
+            )
+            await self.finishSleepRecovery(didReset: didReset)
+            guard didReset, !Task.isCancelled, !self.isQuitting, !self.cupRequiresRelaunch else { return }
+            self.requestKeepAwake(
+                checkExternalState: checkExternalState,
+                retryExternalRelease: retryExternalRelease
+            )
+        }
+    }
+
     private func beginExternalKeepAwake() {
         beginKeepAwakeActivity()
         setOwnsSleepDisabled(false)
@@ -754,6 +783,7 @@ final class AppSettingsStore: ObservableObject {
         guard !Task.isCancelled else { return }
 
         if didReset {
+            needsSleepRecoveryAfterLaunch = false
             needsLegacySleepRecovery = false
             defaults.set(true, forKey: Self.completedSleepGuardMigrationKey)
         }
