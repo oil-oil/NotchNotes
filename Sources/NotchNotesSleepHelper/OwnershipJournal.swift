@@ -78,7 +78,7 @@ final class OwnershipJournal: SleepOwnershipStoring {
         let descriptor = open(directory + "/lock", O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw SleepGuardFailure("Couldn’t lock the sleep recovery journal.") }
         defer { close(descriptor) }
-        let deadline = ProcessInfo.processInfo.systemUptime + 4
+        let deadline = ProcessInfo.processInfo.systemUptime + SleepGuardTiming.journalLock
         while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
             guard errno == EWOULDBLOCK, ProcessInfo.processInfo.systemUptime < deadline else {
                 throw SleepGuardFailure("The previous keep-awake session is still restoring sleep. Please try again.")

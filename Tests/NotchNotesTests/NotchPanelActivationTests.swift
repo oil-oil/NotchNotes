@@ -21,6 +21,8 @@ private final class StubPanelLaunchAtLoginController: LaunchAtLoginControlling {
 
 @MainActor
 private final class StubPanelSystemSleepGuard: SystemSleepGuardControlling {
+    var setupRegistration: SleepHelperRegistration? { nil }
+    func prepareRegistration() async throws {}
     var onUnexpectedStop: ((SleepGuardFailure?) -> Void)?
     var requiresApproval = false
     var isRunning = false

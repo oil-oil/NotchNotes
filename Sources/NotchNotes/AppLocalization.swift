@@ -268,6 +268,31 @@ struct AppStrings: Sendable {
         isChinese ? "语言" : "Language"
     }
 
+    var permissionSetup: String { isChinese ? "权限设置" : "Permission Setup" }
+    var permissionSetupIntro: String {
+        isChinese ? "选择要启用的功能。若 macOS 需要批准，可在“登录项与扩展”中一起确认。" :
+            "Choose the features to enable. If macOS requests approval, review them together in Login Items & Extensions."
+    }
+    var backgroundHelper: String { isChinese ? "防休眠后台服务" : "Keep-awake background service" }
+    var backgroundHelperHelp: String {
+        isChinese ? "提前登记辅助程序。之后点击咖啡杯才会开启防休眠。" :
+            "Register the helper now. Keep-awake starts when you click the coffee cup."
+    }
+    var setupReady: String { isChinese ? "已启用" : "Enabled" }
+    var setupPending: String { isChinese ? "等待系统批准" : "Needs approval" }
+    var setupApply: String { isChinese ? "应用所选设置" : "Apply Selections" }
+    var setupLater: String { isChinese ? "稍后" : "Later" }
+    var setupResults: String { isChinese ? "本次设置结果" : "Results for Your Selection" }
+    var setupRetry: String { isChinese ? "重试" : "Try Again" }
+    var setupDone: String { isChinese ? "完成" : "Done" }
+    var setupUnconfirmed: String {
+        isChinese ? "macOS 尚未确认启用，可重试。" : "macOS hasn’t confirmed this is enabled. You can try again."
+    }
+    var setupInApplications: String {
+        isChinese ? "请把 NotchNotes 移到“应用程序”文件夹后重新打开，再设置后台服务。" :
+            "Move NotchNotes to Applications and reopen it to set up the background service."
+    }
+
     var launchAtLogin: String {
         isChinese ? "开机自启" : "Launch at Login"
     }
@@ -412,8 +437,12 @@ struct AppStrings: Sendable {
         switch error {
         case .approvalRequired:
             return isChinese
-                ? "若要合盖保持唤醒，请在“系统设置 → 通用 → 登录项与扩展”中允许 NotchNotes（仅需授权一次），然后再次点击咖啡杯图标。"
-                : "To keep your Mac awake with the lid closed, allow NotchNotes in System Settings → General → Login Items & Extensions. This is only required once. Then click the coffee cup again."
+                ? "若要合盖保持唤醒，请在“系统设置 → 通用 → 登录项与扩展”中允许 NotchNotes，然后再次点击咖啡杯图标。"
+                : "To keep your Mac awake with the lid closed, allow NotchNotes in System Settings → General → Login Items & Extensions. Then click the coffee cup again."
+        case .helperUnreachable:
+            return isChinese
+                ? "防休眠后台服务未响应，请稍后再点一次咖啡杯。"
+                : "The keep-awake service did not respond. Try the coffee cup again in a moment."
         case .notPackaged:
             return isChinese
                 ? "请从“应用程序”文件夹运行 NotchNotes 以使用合盖防休眠功能（应用包内含所需的后台辅助程序）。"
@@ -425,6 +454,39 @@ struct AppStrings: Sendable {
                 ? "macOS 未能启用合盖防休眠模式，请重试。"
                 : "macOS didn’t enable closed-lid keep-awake mode. Please try again."
         }
+    }
+
+    var backgroundPermissionOffTitle: String { isChinese ? "后台运行权限已关闭" : "Background Permission Turned Off" }
+    var backgroundPermissionRestoredTitle: String { isChinese ? "后台运行权限已恢复" : "Background Permission Restored" }
+    var keepAwakeEndedTitle: String { isChinese ? "防休眠已中断" : "Keep-Awake Session Interrupted" }
+    var sleepRecoveryFailedTitle: String { isChinese ? "暂时无法恢复正常休眠" : "Couldn’t Restore Normal Sleep" }
+
+    var reviewRestoredPermissionTitle: String { isChinese ? "后台权限已恢复，是否退出便签？" : "Background permission is back. Quit NotchNotes?" }
+    var reviewRestoredPermissionMessage: String {
+        isChinese ? "macOS 请求退出。选择“继续使用”可保留便签，之后可重新开启咖啡杯。15 秒内未选择将保存并退出。" :
+            "macOS requested that NotchNotes quit. Choose Continue Using Notes to stay and start the coffee cup again if needed. Notes will be saved and the app will quit in 15 seconds unless you choose."
+    }
+    var continueUsingNotes: String { isChinese ? "继续使用" : "Continue Using Notes" }
+
+    var saveAndQuit: String { isChinese ? "保存并退出" : "Save and Quit" }
+
+    func revokedCupRequiresRelaunch(needsApproval: Bool) -> String {
+        if needsApproval {
+            return isChinese ? "后台运行权限已关闭，咖啡杯已停止。macOS 可能随后退出便签。请保存并退出；恢复后台权限后，重新打开便签即可使用咖啡杯。" :
+                "Background permission was turned off and the coffee cup stopped. macOS may close NotchNotes shortly. Save and quit, then reopen NotchNotes after restoring permission to use the cup again."
+        }
+        return isChinese ? "后台权限已恢复。macOS 仍可能请求退出；若出现确认窗口，可选择“继续使用”。也可现在保存并退出，重新打开后再启用咖啡杯。" :
+            "Background permission is back. macOS may still request that NotchNotes quit. Choose Continue Using Notes if prompted, or save and quit now and reopen to use the coffee cup."
+    }
+
+    var backgroundPermissionRevoked: String {
+        isChinese ? "后台运行权限已关闭，咖啡杯已停止。便签仍可使用。若要恢复防休眠，请在“登录项与扩展”中允许 NotchNotes，然后再点咖啡杯。" :
+            "Background permission was turned off and the coffee cup stopped. You can still use your notes. To resume keep-awake, allow NotchNotes in Login Items & Extensions, then click the cup."
+    }
+
+    var interruptedCupPermissionRestored: String {
+        isChinese ? "上次防休眠因后台权限关闭而中断。权限现已恢复，需要防休眠时可再次点击咖啡杯。" :
+            "Your previous keep-awake session ended when background permission was turned off. Permission is available again. Click the cup to start another session."
     }
 
     var keepAwakeDisconnectedMessage: String {

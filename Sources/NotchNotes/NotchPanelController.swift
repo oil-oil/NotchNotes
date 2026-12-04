@@ -296,7 +296,7 @@ final class NotchPanelController: NSObject {
     override convenience init() {
         self.init(
             store: NoteStore(),
-            settingsStore: AppSettingsStore(),
+            settingsStore: AppSettingsStore(lidDisplay: LidDisplayController()),
             fileShelfStore: FileShelfStore(),
             editorInteractionState: EditorInteractionState(),
             slashSession: SlashCommandSession(),
@@ -389,7 +389,6 @@ final class NotchPanelController: NSObject {
         drawerPanel.placeAtNotch(drawerFrame(for: layout, on: screen))
         drawerPanel.allowsKeyActivation = false
         drawerPanel.orderOut(nil)
-        settingsStore.recoverSleepAfterLaunchIfNeeded()
     }
 
     private var isDrawerOnCurrentSpace: Bool {
@@ -872,6 +871,12 @@ final class NotchPanelController: NSObject {
     }
 
     private func observeSettingsChanges() {
+        settingsStore.onRevocationNotice = { [weak self] in
+            guard let self else { return }
+            self.store.flush(waitForDisk: true)
+            if self.startsEventMonitoring && !self.isExpanded { self.expand(animated: false) }
+        }
+
         settingsStore.$triggerMode
             .dropFirst()
             .sink { [weak self] mode in
@@ -1383,10 +1388,10 @@ final class NotchPanelController: NSObject {
     }
 
     func flush() {
-        store.flush(waitForDisk: true)
         ipcServer?.stop()
         ipcServer = nil
-        settingsStore.stopKeepingAwake()
+        settingsStore.prepareForTermination()
+        store.flush(waitForDisk: true)
     }
 
     private func activateEditor() {

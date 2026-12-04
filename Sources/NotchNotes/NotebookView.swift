@@ -596,12 +596,12 @@ private struct KeepAwakeButton: View {
             }
         }
         .alert(
-            strings.couldNotKeepMacAwakeTitle,
+            settingsStore.keepAwakeAlertTitle,
             isPresented: Binding(
                 get: { settingsStore.keepAwakeErrorMessage != nil },
                 set: { isPresented in
                     if !isPresented {
-                        settingsStore.dismissKeepAwakeError()
+                        settingsStore.dismissKeepAwakeError(acknowledging: false)
                     }
                 }
             )
@@ -609,6 +609,12 @@ private struct KeepAwakeButton: View {
             if settingsStore.keepAwakeNeedsApproval {
                 Button(strings.openSystemSettings) {
                     settingsStore.openKeepAwakeApprovalSettings()
+                }
+            }
+            if settingsStore.cupRequiresRelaunch {
+                Button(strings.saveAndQuit) {
+                    settingsStore.dismissKeepAwakeError()
+                    NSApp.terminate(nil)
                 }
             }
             Button(strings.ok) {

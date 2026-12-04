@@ -211,6 +211,85 @@ final class SleepLeaseControllerTests: XCTestCase {
         XCTAssertFalse(fixture.journal.owned)
     }
 
+    func testSlowReadCannotReviveAnExpiredLease() throws {
+        let f = Fixture()
+        try f.controller.begin(session: session)
+        f.power.disabled = false
+        f.power.onNextRead = { f.clock.time = 9 }
+        XCTAssertThrowsError(try f.controller.renew(session: session)) {
+            XCTAssertEqual(($0 as? SleepGuardFailure)?.code, .sessionExpired)
+        }
+        XCTAssertFalse(f.power.disabled)
+        XCTAssertFalse(f.journal.owned)
+        XCTAssertEqual(f.power.changes.filter { $0 }.count, 1)
+    }
+
+    func testSlowRepairMustRestoreIfLeaseExpiresDuringWrite() throws {
+        let f = Fixture()
+        try f.controller.begin(session: session)
+        f.power.disabled = false
+        f.power.onNextEnable = { f.clock.time = 9 }
+        XCTAssertThrowsError(try f.controller.renew(session: session)) {
+            XCTAssertEqual(($0 as? SleepGuardFailure)?.code, .sessionExpired)
+        }
+        XCTAssertFalse(f.power.disabled)
+        XCTAssertFalse(f.journal.owned)
+    }
+
+    func testSlowQueryDoesNotAddTimeToLease() throws {
+        let f = Fixture()
+        try f.controller.begin(session: session)
+        f.clock.time = 1
+        f.power.onNextRead = { f.clock.time = 3.8 }
+        try f.controller.renew(session: session)
+        f.clock.time = 9
+        try f.controller.tick()
+        XCTAssertFalse(f.power.disabled)
+        XCTAssertFalse(f.journal.owned)
+    }
+
+    func testConsecutiveSlowRepairsFitLeaseWithoutExtendingFromCompletion() throws {
+        let f = Fixture()
+        let controller = SleepLeaseController(power: f.power, ownership: f.journal,
+            now: { f.clock.time })
+        try controller.begin(session: session)
+        for _ in 0..<3 {
+            f.clock.time += SleepGuardTiming.heartbeat
+            let started = f.clock.time
+            f.power.disabled = false
+            f.power.onNextRead = { f.clock.time += SleepGuardTiming.command }
+            f.power.onNextEnable = { f.clock.time += 2 * SleepGuardTiming.command + 0.5 }
+            try controller.renew(session: session)
+            XCTAssertTrue(f.power.disabled)
+            XCTAssertTrue(f.journal.owned)
+            XCTAssertTrue(f.clock.time > started)
+        }
+        f.clock.time += SleepGuardTiming.leaseDuration
+        try controller.tick()
+        XCTAssertFalse(f.power.disabled)
+        XCTAssertFalse(f.journal.owned)
+    }
+
+    func testTimedOutPowerReadIsNotRetriedAndDoesNotExtendLease() throws {
+        let f = Fixture()
+        try f.controller.begin(session: session)
+        f.clock.time = 6
+        f.power.onNextRead = { throw SleepGuardFailure("Timeout", code: .timedOut) }
+        XCTAssertThrowsError(try f.controller.renew(session: session)) {
+            XCTAssertEqual(($0 as? SleepGuardFailure)?.code, .timedOut)
+        }
+        f.clock.time = 8
+        try f.controller.tick()
+        XCTAssertFalse(f.journal.owned)
+    }
+
+    func testTimeoutBudgetsCoverNestedOperationsAndLease() {
+        XCTAssertTrue(SleepGuardTiming.renewalReply > 3 * SleepGuardTiming.command)
+        XCTAssertTrue(SleepGuardTiming.startupRequest > SleepGuardTiming.startupReply + SleepGuardTiming.renewalReply)
+        XCTAssertTrue(SleepGuardTiming.recoveryRequest > SleepGuardTiming.recoveryReply + SleepGuardTiming.workerExit)
+        XCTAssertTrue(SleepGuardTiming.leaseDuration > SleepGuardTiming.heartbeat + 2 * SleepGuardTiming.renewalReply)
+    }
+
     func testFailureWireFormatPreservesCategoryAndNewlines() {
         let original = SleepGuardFailure("Conflict\nTry another setting", code: .powerConflict)
         let decoded = SleepGuardFailure.fromWire(original.wireMessage)
@@ -243,8 +322,11 @@ private final class Power: SleepPowerControlling {
     var onRead: (() -> Void)?
     var wasJournaledBeforeEnabling = false
     init(journal: Journal) { self.journal = journal }
+    var onNextRead: (() throws -> Void)?
+    var onNextEnable: (() -> Void)?
     func isSleepDisabled() throws -> Bool {
         onRead?()
+        let action = onNextRead; onNextRead = nil; try action?()
         return disabled
     }
     func setSleepDisabled(_ value: Bool) throws {
@@ -253,6 +335,7 @@ private final class Power: SleepPowerControlling {
         if value { wasJournaledBeforeEnabling = journal.owned }
         if (value && ignoreEnable) || (!value && ignoreRestore) { return }
         disabled = value
+        if value { let action = onNextEnable; onNextEnable = nil; action?() }
     }
 }
 
@@ -263,6 +346,6 @@ private final class Fixture {
     let controller: SleepLeaseController
     init() {
         power = Power(journal: journal)
-        controller = SleepLeaseController(power: power, ownership: journal, now: { [clock] in clock.time })
+        controller = SleepLeaseController(power: power, ownership: journal, leaseDuration: 8, now: { [clock] in clock.time })
     }
 }

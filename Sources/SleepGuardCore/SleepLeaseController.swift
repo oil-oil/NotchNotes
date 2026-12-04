@@ -67,6 +67,7 @@ public final class SleepLeaseController {
 
     public func renew(session: UUID) throws {
         try requireLiveLease(session)
+        let renewalStarted = now()
         let isDisabled = try power.isSleepDisabled()
         // The power query may outlast the lease.
         try requireLiveLease(session)
@@ -86,6 +87,7 @@ public final class SleepLeaseController {
                 guard try power.isSleepDisabled() else {
                     throw SleepGuardFailure("The sleep setting could not be restored after a power change.", code: .powerConflict)
                 }
+                try requireLiveLease(session)
             } catch {
                 // Prevent a subsequent heartbeat from reviving a failed repair.
                 owner = nil
@@ -93,7 +95,8 @@ public final class SleepLeaseController {
                 throw error
             }
         }
-        deadline = now() + leaseDuration
+        // Slow I/O must not grant extra lifetime or revive an expired lease.
+        deadline = renewalStarted + leaseDuration
     }
 
     private func requireLiveLease(_ session: UUID) throws {

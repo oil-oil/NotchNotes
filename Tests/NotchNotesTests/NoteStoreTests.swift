@@ -39,6 +39,21 @@ final class NoteStoreTests: XCTestCase {
         )
     }
 
+    func testTerminationFlushPersistsEditsAfterTheRevocationAlert() throws {
+        let environment = try makeEnvironment()
+        defer { environment.cleanUp() }
+        let store = NoteStore(defaults: environment.defaults, archiveURL: environment.archiveURL)
+        let settings = AppSettingsStore(defaults: environment.defaults, sleepDisabledState: { false })
+        let controller = NotchPanelController(store: store, settingsStore: settings,
+            fileShelfStore: FileShelfStore(defaults: environment.defaults), startsEventMonitoring: false)
+        store.updateText("Before permission change")
+        settings.onRevocationNotice?()
+        XCTAssertEqual(NoteStore(defaults: environment.defaults, archiveURL: environment.archiveURL).text, "Before permission change")
+        store.updateText("Last edit before quit")
+        controller.flush()
+        XCTAssertEqual(NoteStore(defaults: environment.defaults, archiveURL: environment.archiveURL).text, "Last edit before quit")
+    }
+
     func testDeletedNoteCanBeRestoredWithoutLosingContent() throws {
         let environment = try makeEnvironment()
         defer { environment.cleanUp() }

@@ -53,7 +53,12 @@ final class SleepDaemon: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     }
 
     func perform(_ operation: Operation, session: UUID, reply: @escaping @Sendable (Bool, String?) -> Void) {
+        let receivedAt = ProcessInfo.processInfo.systemUptime
+        if operation == .begin {
+            logger.notice("Received keep-awake begin session=\(session.uuidString, privacy: .public)")
+        }
         queue.async { [self] in
+            let started = ProcessInfo.processInfo.systemUptime
             do {
                 switch operation {
                 case .begin: try watchdog.begin(session: session)
@@ -61,21 +66,27 @@ final class SleepDaemon: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
                 case .recover: try watchdog.recover()
                 case .recoverOwned: try watchdog.recoverAfterRestart()
                 }
+                let elapsed = ProcessInfo.processInfo.systemUptime - receivedAt
+                if operation == .begin || elapsed >= 1 {
+                    logger.notice("Completed \(operation.rawValue, privacy: .public) session=\(session.uuidString, privacy: .public) queued=\(started - receivedAt)s total=\(elapsed)s")
+                }
                 reply(true, nil)
             } catch {
-                logger.error("Sleep operation failed: \(error.localizedDescription, privacy: .public)")
+                logger.error("Failed \(operation.rawValue, privacy: .public) session=\(session.uuidString, privacy: .public) queued=\(started - receivedAt)s total=\(ProcessInfo.processInfo.systemUptime - receivedAt)s: \(error.localizedDescription, privacy: .public)")
                 reply(false, SleepGuardFailure.wrapping(error).wireMessage)
             }
         }
     }
 
-    enum Operation: Sendable { case begin, renew, recover, recoverOwned }
+    enum Operation: String, Sendable { case begin, renew, recover, recoverOwned }
 }
 
 private final class SleepSession: NSObject, SleepGuardXPC, @unchecked Sendable {
     let id = UUID()
     let daemon: SleepDaemon
     init(daemon: SleepDaemon) { self.daemon = daemon }
+
+    func ping(withReply reply: @escaping @Sendable (Bool, String?) -> Void) { reply(true, nil) }
 
     func begin(withReply reply: @escaping @Sendable (Bool, String?) -> Void) {
         daemon.perform(.begin, session: id, reply: reply)
