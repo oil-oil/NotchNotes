@@ -11,6 +11,10 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["zh-Hans-CN", "en-US"]), .chinese)
         XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["zh-Hant-HK"]), .chinese)
         XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["en-US", "zh-Hans-CN"]), .english)
+        XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["ko-KR", "en-US"]), .korean)
+        XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["ko"]), .korean)
+        XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["en-US", "ko-KR"]), .english)
+        XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["kok-IN"]), .english)
         XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: ["ja-JP"]), .english)
         XCTAssertEqual(AppLanguage.defaultLanguage(forPreferredLanguages: []), .english)
     }
@@ -144,6 +148,73 @@ final class LocalizationTests: XCTestCase {
         XCTAssertNotNil(chineseEditMenu.items.first { $0.title == "标题" })
         XCTAssertNotNil(chineseEditMenu.items.first { $0.title == "待办清单" })
         XCTAssertNotNil(chineseEditMenu.items.first { $0.title == "加粗" })
+    }
+
+    func testKoreanIsSelectableFromMenuAndLocalizesMenus() throws {
+        let suiteName = "NotchNotesTests.KoreanLocale.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removeTestSuiteAndPlist(named: suiteName) }
+
+        let settingsStore = AppSettingsStore(
+            defaults: defaults,
+            sleepDisabledState: { false },
+            preferredLanguages: ["en-US"]
+        )
+        let appDelegate = AppDelegate()
+        appDelegate.settingsStoreOverrideForTesting = settingsStore
+
+        let languageSubmenu = try XCTUnwrap(
+            appDelegate.makeStatusContextMenu().items.first { $0.title == "Language" }?.submenu
+        )
+        let koreanMenuItem = try XCTUnwrap(languageSubmenu.items.first { $0.title == "한국어" })
+        appDelegate.selectLanguageFromMenu(koreanMenuItem)
+        XCTAssertEqual(settingsStore.language, .korean)
+
+        let reloadedStore = AppSettingsStore(
+            defaults: defaults,
+            sleepDisabledState: { false },
+            preferredLanguages: ["en-US"]
+        )
+        XCTAssertEqual(reloadedStore.language, .korean)
+
+        let koreanStatusMenu = appDelegate.makeStatusContextMenu()
+        XCTAssertNotNil(koreanStatusMenu.items.first { $0.title == "로그인 시 실행" })
+        XCTAssertNotNil(koreanStatusMenu.items.first { $0.title == "언어" })
+        XCTAssertNotNil(koreanStatusMenu.items.first { $0.title == "NotchNotes 종료" })
+        let koreanEditMenu = appDelegate.makeEditMenu()
+        XCTAssertNotNil(koreanEditMenu.items.first { $0.title == "제목" })
+        XCTAssertNotNil(koreanEditMenu.items.first { $0.title == "할 일 목록" })
+
+        let todoItem = try XCTUnwrap(SlashCommandEngine.builtInItems.first { $0.id == "todo" })
+        XCTAssertEqual(AppStrings(language: .korean).slashItemTitle(todoItem), "할 일 목록")
+        XCTAssertEqual(AppStrings(language: .korean).slashItemHelp(todoItem), "할 일 목록 · Todo List")
+
+        let koreanPasteboard = NSPasteboard.withUniqueName()
+        defer { koreanPasteboard.releaseGlobally() }
+        let copiedPrompt = appDelegate.copyAgentSkillPrompt(to: koreanPasteboard)
+        XCTAssertTrue(copiedPrompt.contains("Set up the `notch-notes` CLI command"))
+    }
+
+    func testKoreanSlashQueriesFindCommands() {
+        XCTAssertEqual(SlashCommandEngine.filterItems(query: "제목").map(\.id), ["h1", "h2", "h3"])
+        XCTAssertEqual(SlashCommandEngine.filterItems(query: "링크").first?.id, "link")
+        XCTAssertEqual(SlashCommandEngine.filterItems(query: "할일").first?.id, "todo")
+    }
+
+    func testSlashItemWithoutKoreanTitleFallsBackToEnglish() {
+        let untranslated = SlashCommandItem(
+            id: "untranslated",
+            title: "Callout",
+            subtitle: "提示",
+            iconName: "info.circle",
+            syntaxHint: ">",
+            keywords: [],
+            isBlockLevel: true,
+            insertion: .text("> ")
+        )
+        let korean = AppStrings(language: .korean)
+        XCTAssertEqual(korean.slashItemTitle(untranslated), "Callout")
+        XCTAssertEqual(korean.slashItemHelp(untranslated), "Callout")
     }
 
     func testMarkdownEngineContextMenuFollowsEditorLocale() throws {
