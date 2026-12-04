@@ -14,6 +14,7 @@ struct SlashCommandItem: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
     let subtitle: String
+    var koreanTitle: String? = nil
     let iconName: String
     let syntaxHint: String
     let keywords: [String]
@@ -64,6 +65,7 @@ enum SlashCommandEngine {
             id: "h1",
             title: "Heading 1",
             subtitle: "一级标题",
+            koreanTitle: "제목 1",
             iconName: "textformat.size.larger",
             syntaxHint: "#",
             keywords: ["1", "#", "header", "标题", "一级"],
@@ -74,6 +76,7 @@ enum SlashCommandEngine {
             id: "h2",
             title: "Heading 2",
             subtitle: "二级标题",
+            koreanTitle: "제목 2",
             iconName: "textformat.size",
             syntaxHint: "##",
             keywords: ["2", "##", "header", "标题", "二级"],
@@ -84,6 +87,7 @@ enum SlashCommandEngine {
             id: "h3",
             title: "Heading 3",
             subtitle: "三级标题",
+            koreanTitle: "제목 3",
             iconName: "textformat.size.smaller",
             syntaxHint: "###",
             keywords: ["3", "###", "header", "标题", "三级"],
@@ -94,6 +98,7 @@ enum SlashCommandEngine {
             id: "todo",
             title: "Todo List",
             subtitle: "待办清单",
+            koreanTitle: "할 일 목록",
             iconName: "checklist",
             syntaxHint: "[]",
             keywords: ["task", "check", "checkbox", "[]", "待办", "任务", "清单"],
@@ -104,6 +109,7 @@ enum SlashCommandEngine {
             id: "bullet",
             title: "Bulleted List",
             subtitle: "无序列表",
+            koreanTitle: "글머리 기호 목록",
             iconName: "list.bullet",
             syntaxHint: "-",
             keywords: ["ul", "unordered", "-", "无序", "列表"],
@@ -114,6 +120,7 @@ enum SlashCommandEngine {
             id: "number",
             title: "Numbered List",
             subtitle: "有序列表",
+            koreanTitle: "번호 목록",
             iconName: "list.number",
             syntaxHint: "1.",
             keywords: ["ol", "ordered", "1.", "有序", "列表", "数字"],
@@ -124,6 +131,7 @@ enum SlashCommandEngine {
             id: "quote",
             title: "Quote",
             subtitle: "引用块",
+            koreanTitle: "인용",
             iconName: "quote.opening",
             syntaxHint: ">",
             keywords: [">", "blockquote", "引用"],
@@ -134,6 +142,7 @@ enum SlashCommandEngine {
             id: "code",
             title: "Code Block",
             subtitle: "代码块",
+            koreanTitle: "코드 블록",
             iconName: "chevron.left.forwardslash.chevron.right",
             syntaxHint: "```",
             keywords: ["```", "snippet", "代码"],
@@ -144,6 +153,7 @@ enum SlashCommandEngine {
             id: "divider",
             title: "Divider",
             subtitle: "分割线",
+            koreanTitle: "구분선",
             iconName: "minus",
             syntaxHint: "---",
             keywords: ["hr", "---", "line", "分割", "分隔线", "横线"],
@@ -154,6 +164,7 @@ enum SlashCommandEngine {
             id: "today",
             title: "Today",
             subtitle: "今日日期",
+            koreanTitle: "오늘 날짜",
             iconName: "calendar",
             syntaxHint: "date",
             keywords: ["date", "calendar", "日期", "今天", "今日"],
@@ -164,6 +175,7 @@ enum SlashCommandEngine {
             id: "now",
             title: "Current Time",
             subtitle: "当前时间",
+            koreanTitle: "현재 시간",
             iconName: "clock",
             syntaxHint: "HH:mm",
             keywords: ["time", "clock", "时间", "当前", "现在"],
@@ -174,6 +186,7 @@ enum SlashCommandEngine {
             id: "link",
             title: "Link",
             subtitle: "链接",
+            koreanTitle: "링크",
             iconName: "link",
             syntaxHint: "[]()",
             keywords: ["url", "[]()", "链接", "超链接", "网址"],
@@ -716,12 +729,14 @@ enum SlashCommandEngine {
         let idLower = item.id.lowercased()
         let titleLower = item.title.lowercased()
         let subtitleLower = item.subtitle.lowercased()
+        let koreanTitle = item.koreanTitle ?? ""
         let keywordsLower = item.keywords.map { $0.lowercased() }
 
         // Tier 0: Exact match on id, title, subtitle, or alias keyword.
         if idLower == normalizedQuery
             || titleLower == normalizedQuery
             || subtitleLower == normalizedQuery
+            || koreanTitle == normalizedQuery
             || keywordsLower.contains(normalizedQuery) {
             return 0
         }
@@ -729,12 +744,13 @@ enum SlashCommandEngine {
         // Tier 1: Prefix match on primary fields (id, title, subtitle).
         if idLower.hasPrefix(normalizedQuery)
             || titleLower.hasPrefix(normalizedQuery)
-            || subtitleLower.hasPrefix(normalizedQuery) {
+            || subtitleLower.hasPrefix(normalizedQuery)
+            || koreanTitle.hasPrefix(normalizedQuery) {
             return 1
         }
 
         // Tier 2: Prefix match on alias keywords or word boundary in English title.
-        let titleWords = titleLower.split(separator: " ")
+        let titleWords = titleLower.split(separator: " ") + koreanTitle.split(separator: " ")
         if keywordsLower.contains(where: { $0.hasPrefix(normalizedQuery) })
             || titleWords.contains(where: { $0.hasPrefix(normalizedQuery) }) {
             return 2
@@ -744,6 +760,8 @@ enum SlashCommandEngine {
         if idLower.contains(normalizedQuery)
             || titleLower.contains(normalizedQuery)
             || subtitleLower.contains(normalizedQuery)
+            || koreanTitle.contains(normalizedQuery)
+            || koreanTitle.replacingOccurrences(of: " ", with: "").contains(normalizedQuery)
             || keywordsLower.contains(where: { $0.contains(normalizedQuery) }) {
             return 3
         }
