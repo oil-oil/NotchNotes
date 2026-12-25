@@ -811,10 +811,6 @@ struct AppStrings: Sendable {
 
     // MARK: - App & Menu Bar Menus
 
-    var openNotchNotes: String {
-        localized(zh: "打开 NotchNotes", en: "Open NotchNotes", ko: "NotchNotes 열기")
-    }
-
     var newNoteMenu: String {
         localized(zh: "新建笔记", en: "New Note", ko: "새 노트")
     }

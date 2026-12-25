@@ -148,8 +148,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func refreshLocalizedUI(for language: AppLanguage? = nil) {
         let resolvedLanguage = language ?? currentLanguage
-        let resolvedStrings = AppStrings(language: resolvedLanguage)
-        statusItem?.button?.toolTip = resolvedStrings.openNotchNotes
         statusContextMenu = makeStatusContextMenu(language: resolvedLanguage)
         buildMenu(for: resolvedLanguage)
     }
@@ -163,7 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         button.action = #selector(statusItemButtonClicked(_:))
         button.target = self
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        button.toolTip = strings.openNotchNotes
+        // No toolTip: on macOS 27, AppKit can leave a status item tooltip stuck on
+        // screen and redraw it under the pointer, far from the menu bar.
+        // https://developer.apple.com/forums/thread/856187
 
         statusContextMenu = makeStatusContextMenu()
         statusItem = item
